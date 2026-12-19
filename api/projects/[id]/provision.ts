@@ -1,0 +1,95 @@
+import { getSessionFromRequest } from '../../../lib/auth.ts'
+import { listUserRepos } from '../../../lib/github.ts'
+import { getSql } from '../../../lib/db.ts'
+import { createProjectSandbox } from '../../../lib/sandbox.ts'
+import { json, badRequest, unauthorized, serverError, originOk } from '../../../lib/http.ts'
+import crypto from 'node:crypto'
+
+export const config = { runtime: 'nodejs' as const }
+
+function projectIdToRepoId(id: string): number | null {
+  const m = /^github-(\d+)$/.exec(id)
+  if (!m) return null
+  const n = Number(m[1])
+  return Number.isFinite(n) ? n : null
+}
+
+export default async function handler(req: Request): Promise<Response> {
+  if (req.method !== 'POST') return badRequest('Method not allowed')
+  if (!originOk(req)) return badRequest('Invalid origin')
+  const session = await getSessionFromRequest(req)
+  if (!session) return unauthorized()
+
+  const url = new URL(req.url)
+  const pathMatch = /\/api\/projects\/([^/]+)\/provision/.exec(url.pathname)
+  const id = pathMatch?.[1]
+  if (!id) return badRequest('Missing project id')
+  const repoId = projectIdToRepoId(id)
+  if (!repoId) return badRequest('Invalid project id format')
+  const projectId = `github-${repoId}`
+
+  try {
+    const repos = await listUserRepos(session.gh_token)
+    const repo = repos.find((r) => r.id === repoId)
+    if (!repo) return badRequest('Repository not found')
+
+    const sql = getSql()
+    const userRows = (await sql`
+      INSERT INTO users (github_user_id, login)
+      VALUES (${session.sub}, ${session.login})
+      ON CONFLICT (github_user_id) DO UPDATE SET login = EXCLUDED.login
+      RETURNING id
+    `) as { id: string }[]
+    const userId = userRows[0].id
+
+    const sandboxName = `proj-${repoId}-${crypto.randomBytes(6).toString('hex')}`
+    const opencodeSessionId = crypto.randomUUID()
+    const sandbox = await createProjectSandbox({ name: sandboxName, vcpus: 2 })
+
+    const directory = '/workspaces/repo'
+    const cloneUrl = `https://x-access-token:${session.gh_token}@github.com/${repo.full_name}.git`
+    const cloneScript = `set -e
+mkdir -p /workspaces
+if [ -d "${directory}/.git" ]; then echo ALREADY_CLONED; else
+  git clone "${cloneUrl}" "${directory}" 2>&1 | tail -5
+fi
+echo "---"
+ls -la "${directory}" 2>&1 | head -5
+echo "---"
+git -C "${directory}" rev-parse --abbrev-ref HEAD 2>&1 || true
+`
+    let cloneStatus = 'unknown'
+    try {
+      const cmd = await sandbox.runCommand({
+        cmd: 'sh',
+        args: ['-c', cloneScript],
+      })
+      const stdout = await (cmd as unknown as { stdout: () => Promise<string> }).stdout()
+      cloneStatus = stdout.slice(0, 500)
+    } catch (e) {
+      cloneStatus = e instanceof Error ? e.message : 'clone failed'
+    }
+
+    await sql`
+      INSERT INTO projects (id, user_id, repo_full_name, repo_id, default_branch, sandbox_name, directory, opencode_session_id, provisioned_at)
+      VALUES (${projectId}, ${userId}, ${repo.full_name}, ${repo.id}, ${repo.default_branch}, ${sandboxName}, ${directory}, ${opencodeSessionId}, now())
+      ON CONFLICT (id) DO UPDATE SET
+        sandbox_name = EXCLUDED.sandbox_name,
+        directory = EXCLUDED.directory,
+        opencode_session_id = EXCLUDED.opencode_session_id,
+        provisioned_at = now(),
+        updated_at = now()
+    `
+
+    return json({
+      provisioned: true,
+      projectId,
+      sandboxName,
+      directory,
+      opencodeSessionId,
+      clonePreview: cloneStatus,
+    })
+  } catch (e) {
+    return serverError(e instanceof Error ? e.message : 'Provision failed')
+  }
+}

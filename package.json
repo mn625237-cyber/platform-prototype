@@ -7,10 +7,15 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "typecheck:api": "tsc -p tsconfig.api.json"
   },
   "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
+    "@octokit/rest": "^22.0.1",
+    "@vercel/sandbox": "^5.4.1",
     "express": "^5.3.0",
+    "jose": "^6.3.1",
     "lucide-react": "^1.88.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
@@ -28,5 +33,8 @@
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.73.0",
     "vite": "^8.4.0"
+  },
+  "engines": {
+    "node": "22.x"
   }
 }

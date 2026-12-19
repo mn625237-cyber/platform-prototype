@@ -1,0 +1,55 @@
+import {
+  buildSessionCookie,
+  signSession,
+} from '../../lib/auth.ts'
+import {
+  buildClearStateCookie,
+  readStateFromRequest,
+} from '../../lib/oauth-state.ts'
+import { getAuthenticatedUser } from '../../lib/github.ts'
+import { badRequest, serverError } from '../../lib/http.ts'
+
+type TokenResponse = {
+  access_token?: string
+  token_type?: string
+  scope?: string
+  error?: string
+  error_description?: string
+}
+
+export default async function handler(req: Request): Promise<Response> {
+  if (req.method !== 'GET') return badRequest('Method not allowed')
+  const url = new URL(req.url)
+  const code = url.searchParams.get('code')
+  const state = url.searchParams.get('state')
+  const stateCookie = readStateFromRequest(req)
+
+  if (!code) return badRequest('Missing code')
+  if (!state || !stateCookie || state !== stateCookie) return badRequest('Invalid state')
+
+  const clientId = process.env.GITHUB_OAUTH_CLIENT_ID
+  const clientSecret = process.env.GITHUB_OAUTH_CLIENT_SECRET
+  const allowedId = Number(process.env.ALLOWED_GITHUB_USER_ID || '')
+  if (!clientId || !clientSecret) return serverError('OAuth not configured')
+  if (!Number.isFinite(allowedId) || allowedId <= 0) return serverError('ALLOWED_GITHUB_USER_ID not configured')
+
+  const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+    method: 'POST',
+    headers: { accept: 'application/json', 'content-type': 'application/json' },
+    body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
+  })
+  if (!tokenRes.ok) return serverError('Token exchange failed')
+  const tokenJson = (await tokenRes.json()) as TokenResponse
+  if (!tokenJson.access_token) return serverError(tokenJson.error || 'No token returned')
+
+  const user = await getAuthenticatedUser(tokenJson.access_token)
+  if (user.id !== allowedId) return badRequest('Not authorized')
+
+  const jwt = await signSession({ sub: user.id, login: user.login, gh_token: tokenJson.access_token })
+  const headers = new Headers()
+  headers.append('set-cookie', buildSessionCookie(jwt))
+  headers.append('set-cookie', buildClearStateCookie())
+  headers.set('location', '/')
+  headers.set('cache-control', 'no-store')
+  return new Response(null, { status: 302, headers })
+}
