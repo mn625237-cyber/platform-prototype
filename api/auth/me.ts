@@ -1,5 +1,5 @@
-import { getSessionFromRequest } from '../../lib/auth.ts'
-import { json, badRequest, unauthorized } from '../../lib/http.ts'
+import { getSessionFromRequest } from '../../lib/auth.js'
+import { json, badRequest, unauthorized } from '../../lib/http.js'
 
 export default async function handler(req: Request): Promise<Response> {
   if (req.method !== 'GET') return badRequest('Method not allowed')

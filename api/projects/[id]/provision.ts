@@ -1,8 +1,8 @@
-import { getSessionFromRequest } from '../../../lib/auth.ts'
-import { listUserRepos } from '../../../lib/github.ts'
-import { getSql } from '../../../lib/db.ts'
-import { createProjectSandbox } from '../../../lib/sandbox.ts'
-import { json, badRequest, unauthorized, serverError, originOk } from '../../../lib/http.ts'
+import { getSessionFromRequest } from '../../../lib/auth.js'
+import { listUserRepos } from '../../../lib/github.js'
+import { getSql } from '../../../lib/db.js'
+import { createProjectSandbox } from '../../../lib/sandbox.js'
+import { json, badRequest, unauthorized, serverError, originOk } from '../../../lib/http.js'
 import crypto from 'node:crypto'
 
 export const config = { runtime: 'nodejs' as const }

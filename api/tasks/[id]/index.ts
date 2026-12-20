@@ -1,8 +1,8 @@
-import { getSessionFromRequest } from '../../../lib/auth.ts'
-import { getTaskById, listMessages, updateTaskStatus } from '../../../lib/tasks.ts'
-import { getSandboxByName, getCommandStatus } from '../../../lib/sandbox.ts'
-import { getSql } from '../../../lib/db.ts'
-import { json, badRequest, unauthorized, notFound, serverError } from '../../../lib/http.ts'
+import { getSessionFromRequest } from '../../../lib/auth.js'
+import { getTaskById, listMessages, updateTaskStatus } from '../../../lib/tasks.js'
+import { getSandboxByName, getCommandStatus } from '../../../lib/sandbox.js'
+import { getSql } from '../../../lib/db.js'
+import { json, badRequest, unauthorized, notFound, serverError } from '../../../lib/http.js'
 
 export const config = { runtime: 'nodejs' as const }
 

@@ -1,5 +1,5 @@
-import { buildStateCookie, generateState } from '../../lib/oauth-state.ts'
-import { badRequest, serverError } from '../../lib/http.ts'
+import { buildStateCookie, generateState } from '../../lib/oauth-state.js'
+import { badRequest, serverError } from '../../lib/http.js'
 
 export default async function handler(req: Request): Promise<Response> {
   if (req.method !== 'GET') return badRequest('Method not allowed')

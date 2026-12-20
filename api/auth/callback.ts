@@ -1,13 +1,13 @@
 import {
   buildSessionCookie,
   signSession,
-} from '../../lib/auth.ts'
+} from '../../lib/auth.js'
 import {
   buildClearStateCookie,
   readStateFromRequest,
-} from '../../lib/oauth-state.ts'
-import { getAuthenticatedUser } from '../../lib/github.ts'
-import { badRequest, serverError } from '../../lib/http.ts'
+} from '../../lib/oauth-state.js'
+import { getAuthenticatedUser } from '../../lib/github.js'
+import { badRequest, serverError } from '../../lib/http.js'
 
 type TokenResponse = {
   access_token?: string

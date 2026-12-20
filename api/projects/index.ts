@@ -1,7 +1,7 @@
-import { getSessionFromRequest } from '../../lib/auth.ts'
-import { listUserRepos } from '../../lib/github.ts'
-import { getSql } from '../../lib/db.ts'
-import { json, badRequest, unauthorized, serverError } from '../../lib/http.ts'
+import { getSessionFromRequest } from '../../lib/auth.js'
+import { listUserRepos } from '../../lib/github.js'
+import { getSql } from '../../lib/db.js'
+import { json, badRequest, unauthorized, serverError } from '../../lib/http.js'
 
 type DbProject = {
   id: string

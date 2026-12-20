@@ -1,9 +1,9 @@
-import { getSessionFromRequest } from '../../lib/auth.ts'
-import { getSql } from '../../lib/db.ts'
-import { getSandboxByName, runOpencodeCommand } from '../../lib/sandbox.ts'
-import { buildOpencodeArgs, buildReadPrompt } from '../../lib/opencode.ts'
-import { createTask, updateTaskStatus, addMessage } from '../../lib/tasks.ts'
-import { json, badRequest, unauthorized, serverError, originOk, readJson } from '../../lib/http.ts'
+import { getSessionFromRequest } from '../../lib/auth.js'
+import { getSql } from '../../lib/db.js'
+import { getSandboxByName, runOpencodeCommand } from '../../lib/sandbox.js'
+import { buildOpencodeArgs, buildReadPrompt } from '../../lib/opencode.js'
+import { createTask, updateTaskStatus, addMessage } from '../../lib/tasks.js'
+import { json, badRequest, unauthorized, serverError, originOk, readJson } from '../../lib/http.js'
 
 export const config = { runtime: 'nodejs' as const }
 

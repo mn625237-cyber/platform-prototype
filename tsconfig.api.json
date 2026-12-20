@@ -1,11 +1,14 @@
 {
   "compilerOptions": {
     "target": "es2023",
-    "lib": ["ES2023"],
+    "lib": [
+      "ES2023"
+    ],
     "module": "esnext",
     "moduleResolution": "bundler",
-    "types": ["node"],
-    "allowImportingTsExtensions": true,
+    "types": [
+      "node"
+    ],
     "verbatimModuleSyntax": true,
     "moduleDetection": "force",
     "noEmit": true,
@@ -16,5 +19,8 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["api", "lib"]
+  "include": [
+    "api",
+    "lib"
+  ]
 }
