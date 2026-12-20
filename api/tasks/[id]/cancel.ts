@@ -1,6 +1,6 @@
-import { getSessionFromRequest } from '../../../lib/auth.js'
-import { getTaskById, updateTaskStatus } from '../../../lib/tasks.js'
-import { json, badRequest, unauthorized, notFound, serverError, originOk } from '../../../lib/http.js'
+import { getSessionFromRequest } from '../../_lib/auth.js'
+import { getTaskById, updateTaskStatus } from '../../_lib/tasks.js'
+import { json, badRequest, unauthorized, notFound, serverError, originOk } from '../../_lib/http.js'
 
 export const config = { runtime: 'nodejs' as const }
 

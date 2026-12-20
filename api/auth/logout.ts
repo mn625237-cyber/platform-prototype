@@ -1,5 +1,5 @@
-import { buildLogoutCookie } from '../../lib/auth.js'
-import { badRequest } from '../../lib/http.js'
+import { buildLogoutCookie } from '../_lib/auth.js'
+import { badRequest } from '../_lib/http.js'
 
 export default async function handler(req: Request): Promise<Response> {
   if (req.method !== 'POST') return badRequest('Method not allowed')

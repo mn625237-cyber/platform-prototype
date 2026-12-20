@@ -20,7 +20,6 @@
     "noFallthroughCasesInSwitch": true
   },
   "include": [
-    "api",
-    "lib"
+    "api"
   ]
 }
