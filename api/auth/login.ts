@@ -1,9 +1,9 @@
 import { buildStateCookie, generateState } from '../_lib/oauth-state.js'
-import { badRequest, serverError } from '../_lib/http.js'
+import { serverError } from '../_lib/http.js'
 
-export default async function handler(req: Request): Promise<Response> {
-  if (req.method !== 'GET') return badRequest('Method not allowed')
-  const clientId = process.env.GITHUB_OAUTH_CLIENT_ID
+export async function GET(_req: Request): Promise<Response> {
+  void _req
+const clientId = process.env.GITHUB_OAUTH_CLIENT_ID
   if (!clientId) return serverError('GITHUB_OAUTH_CLIENT_ID not configured')
   const state = generateState()
   const url = new URL('https://github.com/login/oauth/authorize')

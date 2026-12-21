@@ -1,9 +1,7 @@
 import { buildLogoutCookie } from '../_lib/auth.js'
-import { badRequest } from '../_lib/http.js'
-
-export default async function handler(req: Request): Promise<Response> {
-  if (req.method !== 'POST') return badRequest('Method not allowed')
-  return new Response(JSON.stringify({ ok: true }), {
+export async function POST(_req: Request): Promise<Response> {
+  void _req
+return new Response(JSON.stringify({ ok: true }), {
     status: 200,
     headers: {
       'content-type': 'application/json; charset=utf-8',

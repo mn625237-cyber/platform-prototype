@@ -13,9 +13,8 @@ type CreateBody = {
   idempotencyKey: string
 }
 
-export default async function handler(req: Request): Promise<Response> {
-  if (req.method !== 'POST') return badRequest('Method not allowed')
-  if (!originOk(req)) return badRequest('Invalid origin')
+export async function POST(req: Request): Promise<Response> {
+if (!originOk(req)) return badRequest('Invalid origin')
   const session = await getSessionFromRequest(req)
   if (!session) return unauthorized()
 

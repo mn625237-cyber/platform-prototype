@@ -17,9 +17,8 @@ type TokenResponse = {
   error_description?: string
 }
 
-export default async function handler(req: Request): Promise<Response> {
-  if (req.method !== 'GET') return badRequest('Method not allowed')
-  const url = new URL(req.url)
+export async function GET(req: Request): Promise<Response> {
+const url = new URL(req.url)
   const code = url.searchParams.get('code')
   const state = url.searchParams.get('state')
   const stateCookie = readStateFromRequest(req)

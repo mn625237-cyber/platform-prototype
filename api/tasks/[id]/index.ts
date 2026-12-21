@@ -8,9 +8,8 @@ export const config = { runtime: 'nodejs' as const }
 
 type Checkpoint = { commandId?: string; sandboxName?: string; directory?: string }
 
-export default async function handler(req: Request): Promise<Response> {
-  if (req.method !== 'GET') return badRequest('Method not allowed')
-  const session = await getSessionFromRequest(req)
+export async function GET(req: Request): Promise<Response> {
+const session = await getSessionFromRequest(req)
   if (!session) return unauthorized()
 
   const url = new URL(req.url)

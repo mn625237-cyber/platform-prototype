@@ -1,7 +1,7 @@
 import { getSessionFromRequest } from '../_lib/auth.js'
 import { listUserRepos } from '../_lib/github.js'
 import { getSql } from '../_lib/db.js'
-import { json, badRequest, unauthorized, serverError } from '../_lib/http.js'
+import { json, unauthorized, serverError } from '../_lib/http.js'
 
 type DbProject = {
   id: string
@@ -13,9 +13,8 @@ type DbProject = {
   provisioned_at: string | null
 }
 
-export default async function handler(req: Request): Promise<Response> {
-  if (req.method !== 'GET') return badRequest('Method not allowed')
-  const session = await getSessionFromRequest(req)
+export async function GET(req: Request): Promise<Response> {
+const session = await getSessionFromRequest(req)
   if (!session) return unauthorized()
 
   try {
