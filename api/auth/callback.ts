@@ -23,6 +23,29 @@ const url = new URL(req.url)
   const state = url.searchParams.get('state')
   const stateCookie = readStateFromRequest(req)
 
+  {
+    const cookieHeader = req.headers.get('cookie') || ''
+    const statePresent = typeof state === 'string' && state.length > 0
+    const cookieHeaderPresent = cookieHeader.length > 0
+    const cookiePresent = typeof stateCookie === 'string' && stateCookie.length > 0
+    const stateMatches = statePresent && cookiePresent && state === stateCookie
+    let requestHost: string | null = null
+    try { requestHost = new URL(req.url).host } catch { /* ignore */ }
+    console.log(JSON.stringify({
+      where: 'auth/callback',
+      statePresent,
+      stateLen: state?.length ?? 0,
+      cookieHeaderPresent,
+      cookieHeaderLen: cookieHeader.length,
+      cookiePresent,
+      cookieLen: stateCookie?.length ?? 0,
+      stateMatches,
+      requestMethod: req.method,
+      requestHost,
+      ts: Date.now(),
+    }))
+  }
+
   if (!code) return badRequest('Missing code')
   if (!state || !stateCookie || state !== stateCookie) return badRequest('Invalid state')
 

@@ -6,6 +6,21 @@ export async function GET(_req: Request): Promise<Response> {
 const clientId = process.env.GITHUB_OAUTH_CLIENT_ID
   if (!clientId) return serverError('GITHUB_OAUTH_CLIENT_ID not configured')
   const state = generateState()
+  {
+    const cookieBuilt = buildStateCookie(state)
+    const cookieBuilderOk =
+      cookieBuilt.includes('oauth_state=') &&
+      cookieBuilt.includes('HttpOnly') &&
+      cookieBuilt.includes('SameSite=Lax') &&
+      cookieBuilt.includes('Secure') &&
+      cookieBuilt.includes('Path=/')
+    console.log(JSON.stringify({
+      where: 'auth/login',
+      stateLen: state.length,
+      cookieBuilderOk,
+      ts: Date.now(),
+    }))
+  }
   const url = new URL('https://github.com/login/oauth/authorize')
   url.searchParams.set('client_id', clientId)
   url.searchParams.set('scope', 'read:user repo')
