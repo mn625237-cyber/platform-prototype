@@ -34,6 +34,4 @@ dist-ssr
 service.json
 data/
 *.bak*
-file.read_text()
-urce*
 platform-prototype-logs/

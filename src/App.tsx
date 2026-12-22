@@ -6,34 +6,8 @@ import {
   Settings, Sparkles, Sun, Wrench, X,
 } from 'lucide-react'
 import { applyResolvedTheme, useResolvedTheme, useThemeMode } from './theme'
-
-type ChatMessage = { id: string; role: string; text: string }
-
-function parseChatMessages(value: unknown): ChatMessage[] {
-  if (!Array.isArray(value)) return []
-  return value.map((item: unknown, index): ChatMessage => {
-    const record = typeof item === 'object' && item !== null ? (item as Record<string, unknown>) : {}
-    const infoValue = record.info
-    const info = typeof infoValue === 'object' && infoValue !== null ? (infoValue as Record<string, unknown>) : record
-    const role = record.type === 'text' && typeof record.text === 'string'
-      ? 'user'
-      : String(info.role ?? record.role ?? record.type ?? '')
-    const id = String(info.id ?? record.id ?? index)
-    let text = typeof record.text === 'string' ? record.text : ''
-    if (!text) {
-      const content = Array.isArray(record.content) ? record.content : Array.isArray(record.parts) ? record.parts : []
-      text = content
-        .map((part: unknown) => {
-          if (typeof part !== 'object' || part === null) return ''
-          const entry = part as Record<string, unknown>
-          return entry.type === 'text' && typeof entry.text === 'string' ? entry.text : ''
-        })
-        .filter(Boolean)
-        .join('\n')
-    }
-    return { id, role, text }
-  }).filter((item) => item.text.trim() && ['user', 'assistant'].includes(item.role))
-}
+import { parseChatMessages, type ChatMessage } from './lib/chat'
+import { deriveEngineState, ENGINE_STATE_COPY } from './lib/engine-state'
 
 type CloudProject = {
   id: string
@@ -49,7 +23,7 @@ type CloudProject = {
 
 type UIProject = CloudProject & { displayName: string; color: string }
 type NavKey = 'chat' | 'projects' | 'tools' | 'activity' | 'settings'
-type EngineStatus = 'checking' | 'connected' | 'disconnected'
+type SessionStatus = 'loading' | 'ready' | 'needs-provision' | 'no-project' | 'unknown'
 type AuthStatus = 'loading' | 'authenticated' | 'unauthenticated'
 
 const PROJECT_COLORS = ['#3b82f6', '#22c55e', '#f59e0b', '#a78bfa', '#06b6d4', '#ec4899']
@@ -92,17 +66,16 @@ function App() {
     : null
   const isProvisioned = Boolean(selectedProject?.provisioned)
 
-  const sessionStatus: 'loading' | 'found' | 'unconfigured' =
+  const sessionStatus: SessionStatus =
     projectsLoading && !selectedProject ? 'loading'
-    : !selectedProject ? 'unconfigured'
-    : !isProvisioned ? 'unconfigured'
-    : 'found'
+    : projectsError && !selectedProject ? 'unknown'
+    : !selectedProjectId ? 'no-project'
+    : !selectedProject ? 'unknown'
+    : !isProvisioned ? 'needs-provision'
+    : 'ready'
 
-  const engineStatus: EngineStatus =
-    authStatus !== 'authenticated' ? 'disconnected'
-    : !selectedProject ? 'disconnected'
-    : !isProvisioned ? 'disconnected'
-    : 'connected'
+  const engineState = deriveEngineState({ hasProject: Boolean(selectedProject), isProvisioned })
+  const engineCopy = ENGINE_STATE_COPY[engineState]
 
   useEffect(() => {
     let active = true
@@ -152,7 +125,7 @@ function App() {
   useEffect(() => {
     let active = true
     async function load() {
-      if (!selectedProjectId || sessionStatus !== 'found') {
+      if (!selectedProjectId || sessionStatus !== 'ready') {
         if (active) setMessages([])
         return
       }
@@ -366,9 +339,9 @@ function App() {
 
         <div className="sidebar-footer">
           <button className={`nav-item ${activeNav === 'settings' ? 'active' : ''}`} onClick={() => navigate('settings')}><Settings size={18} /><span>الإعدادات</span></button>
-          <div className={`engine-chip ${engineStatus}`}>
+          <div className="engine-chip unknown" title={engineCopy.detail}>
             <span className="engine-dot" />
-            <span>{engineStatus === 'connected' ? 'OpenCode متصل' : engineStatus === 'disconnected' ? 'المحرك غير متصل' : 'جارٍ الفحص'}</span>
+            <span>{engineCopy.label}</span>
           </div>
         </div>
       </aside>
@@ -380,12 +353,19 @@ function App() {
             <span className="breadcrumb-nav">{navLabels[activeNav]}</span>
             {activeNav === 'chat' && selectedProject && (<><span className="breadcrumb-sep">/</span><strong>{selectedProject.displayName}</strong></>)}
           </div>
-          <div className={`engine-indicator ${engineStatus}`} title={engineStatus === 'connected' ? 'متصل' : 'غير متصل'}><span className="engine-dot" /></div>
+          <div className="engine-indicator unknown" title={engineCopy.detail}><span className="engine-dot" /></div>
         </header>
 
         {activeNav === 'chat' && (
           <section className="chat-screen">
-            {!selectedProject && !projectsLoading && (
+            {sessionStatus === 'loading' && (
+              <div className="state-card loading">
+                <span className="spinner" />
+                <span>جارٍ تحميل المشروعات...</span>
+              </div>
+            )}
+
+            {sessionStatus === 'no-project' && (
               <div className="empty-hero">
                 <div className="hero-icon"><Sparkles size={26} /></div>
                 <h2>اختر مشروعًا</h2>
@@ -393,7 +373,15 @@ function App() {
               </div>
             )}
 
-            {selectedProject && sessionStatus === 'unconfigured' && (
+            {sessionStatus === 'unknown' && (
+              <div className="state-card error">
+                <AlertTriangle size={22} />
+                <strong>تعذّر التحقق من المشروع</strong>
+                <p>لم نتمكن من قراءة قائمة المشروعات. قد تكون الجلسة منتهية أو الخادم غير متاح، وستُعاد المحاولة تلقائيًا.</p>
+              </div>
+            )}
+
+            {selectedProject && sessionStatus === 'needs-provision' && (
               <div className="state-card">
                 <AlertTriangle size={22} />
                 <strong>هذا المشروع غير مُجهَّز بعد</strong>
@@ -405,7 +393,7 @@ function App() {
               </div>
             )}
 
-            {selectedProject && sessionStatus === 'found' && messages.length === 0 && !isTaskRunning && (
+            {selectedProject && sessionStatus === 'ready' && messages.length === 0 && !isTaskRunning && (
               <div className="empty-hero">
                 <div className="hero-icon"><Sparkles size={26} /></div>
                 <h2>ماذا سنبني اليوم؟</h2>
@@ -442,7 +430,7 @@ function App() {
               <div className="chat-error"><AlertTriangle size={16} /><span>{chatError}</span></div>
             )}
 
-            {selectedProject && sessionStatus === 'found' && (
+            {selectedProject && sessionStatus === 'ready' && (
               <div className="composer-wrap">
                 <div className="composer">
                   <textarea
@@ -527,10 +515,11 @@ function App() {
             </div>
             <div className="settings-group">
               <h2>حالة المحرك</h2>
-              <div className={`engine-row ${engineStatus}`}>
+              <div className="engine-row unknown">
                 <span className="engine-dot" />
-                <span>{engineStatus === 'connected' ? 'OpenCode متصل' : engineStatus === 'disconnected' ? 'غير متصل' : 'جارٍ الفحص'}</span>
+                <span>{engineCopy.label}</span>
               </div>
+              <p style={{ fontSize: 13, color: 'var(--text-muted)', lineHeight: 1.6 }}>{engineCopy.detail}</p>
             </div>
             <div className="settings-group">
               <h2>حول</h2>
