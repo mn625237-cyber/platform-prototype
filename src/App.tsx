@@ -310,16 +310,23 @@ function App() {
         setProjectsError('انتهت صلاحية الوصول إلى GitHub. أعد تسجيل الدخول للمتابعة.')
         return
       }
-      const data = await res.json()
-      if (!res.ok || !data.provisioned) throw new Error('provision rejected')
-      const pr = await fetch('/api/projects')
-      if (pr.ok) {
-        const pd = await pr.json()
-        const list: UIProject[] = (pd.projects || []).map(toUIProject)
-        setProjects(list)
+      const data = (await res.json().catch(() => null)) as { provisioned?: boolean; error?: string } | null
+      if (!res.ok || !data?.provisioned) {
+        throw new Error(typeof data?.error === 'string' && data.error ? data.error : 'provision rejected')
       }
-    } catch {
-      setProvisionError('تعذّر تجهيز المشروع. تحقق من الاتصال ثم أعد المحاولة.')
+      const pr = await fetch('/api/projects')
+      if (!pr.ok) {
+        setProvisionError('تم إنشاء البيئة، لكن تعذّر تحديث قائمة المشروعات. أعد تحميل الصفحة للمتابعة.')
+        return
+      }
+      const pd = await pr.json()
+      const list: UIProject[] = (pd.projects || []).map(toUIProject)
+      setProjects(list)
+    } catch (e) {
+      const message = e instanceof Error && e.message && e.message !== 'provision rejected'
+        ? e.message
+        : 'تعذّر تجهيز المشروع. تحقق من الاتصال ثم أعد المحاولة.'
+      setProvisionError(message)
     } finally {
       setProvisioning(false)
     }

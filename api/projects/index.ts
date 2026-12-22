@@ -1,6 +1,7 @@
 import { getSessionFromRequest, reauthRequired } from '../_lib/auth.js'
 import { isGitHubAuthError, listUserRepos, type RepoSummary } from '../_lib/github.js'
 import { getSql } from '../_lib/db.js'
+import { findProjectRow, indexProjectRows } from '../_lib/project-index.js'
 import { json, unauthorized, serverError } from '../_lib/http.js'
 
 async function loadUserRepos(token: string): Promise<RepoSummary[] | Response> {
@@ -15,7 +16,7 @@ async function loadUserRepos(token: string): Promise<RepoSummary[] | Response> {
 type DbProject = {
   id: string
   repo_full_name: string
-  repo_id: number
+  repo_id: string | number
   sandbox_name: string | null
   directory: string | null
   opencode_session_id: string | null
@@ -37,9 +38,9 @@ const session = await getSessionFromRequest(req)
       FROM projects WHERE user_id = (SELECT id FROM users WHERE github_user_id = ${session.sub} LIMIT 1)
     `) as DbProject[]
 
-    const byId = new Map(rows.map((r) => [r.repo_id, r]))
+    const byId = indexProjectRows(rows)
     const projects = repos.map((repo) => {
-      const dbRow = byId.get(repo.id)
+      const dbRow = findProjectRow(byId, repo.id)
       const projectId = `github-${repo.id}`
       return {
         id: projectId,
