@@ -2,12 +2,18 @@ import { getSessionFromRequest } from '../_lib/auth.js'
 import { getSql } from '../_lib/db.js'
 import { getSandboxByName, runOpencodeCommand, runShellCapture } from '../_lib/sandbox.js'
 import { buildOpencodeArgs, buildReadPrompt, buildWritePrompt, normalizeTaskMode } from '../_lib/opencode.js'
-import { validateAgentModel } from '../_lib/agent-model.js'
+import {
+  DEFAULT_PROVIDER,
+  PROVIDERS,
+  defaultModelFor,
+  parseProviderId,
+  resolveProviderKey,
+  validateAgentModel,
+} from '../_lib/agent-model.js'
 import {
   agentRuntimeFailureMessage,
   buildAgentRuntimeScript,
   parseAgentRuntimeOutput,
-  resolveAgentLaunchConfig,
 } from '../_lib/agent-runtime.js'
 import { buildSnapshotScript, parseSnapshotTree } from '../_lib/changes.js'
 import {
@@ -28,6 +34,9 @@ type CreateBody = {
   prompt: string
   idempotencyKey: string
   mode?: string
+  provider?: string
+  model?: string
+  paidConsent?: boolean
 }
 
 export async function POST(req: Request): Promise<Response> {
@@ -42,6 +51,20 @@ if (!originOk(req)) return badRequest('Invalid origin')
   if (body.prompt.length > 20000) return badRequest('Prompt too long')
 
   const mode = normalizeTaskMode(body.mode)
+  if (body.provider !== undefined && !parseProviderId(body.provider)) {
+    return badRequest('مزوّد غير معروف. المتاح: openrouter أو deepseek.')
+  }
+  const provider = parseProviderId(body.provider) ?? DEFAULT_PROVIDER
+  const model = (body.model ?? '').trim() || defaultModelFor(provider, process.env)
+  const key = resolveProviderKey(provider, process.env)
+  const modelCheck = validateAgentModel({
+    mode,
+    provider,
+    model,
+    hasKey: key.hasKey,
+    paidConsent: body.paidConsent === true,
+  })
+  if (!modelCheck.ok) return json({ error: modelCheck.reason }, { status: 400 })
 
   try {
     const sql = getSql()
@@ -81,16 +104,6 @@ if (!originOk(req)) return badRequest('Invalid origin')
     await addMessage({ projectId: body.projectId, taskId, role: 'user', text: body.prompt })
 
     try {
-      const launch = resolveAgentLaunchConfig(process.env)
-      const modelCheck = validateAgentModel({
-        mode,
-        model: launch.model,
-        hasOpenRouterKey: Boolean(launch.env.OPENROUTER_API_KEY),
-      })
-      if (!modelCheck.ok) {
-        await updateTaskStatus({ taskId, status: 'failed', errorMessage: modelCheck.reason })
-        return json({ taskId, status: 'failed', mode, error: modelCheck.reason }, { status: 502 })
-      }
 
       const sandbox = await getSandboxByName(project.sandbox_name)
       const directory = project.directory || '/workspaces/repo'
@@ -119,17 +132,27 @@ if (!originOk(req)) return badRequest('Invalid origin')
         prompt: mode === 'read' ? buildReadPrompt(body.prompt) : buildWritePrompt(body.prompt),
         sessionId: project.opencode_session_id,
         mode,
-        model: launch.model,
+        model: modelCheck.model,
       })
-      const { commandId, agentPidFile } = await runOpencodeCommand(sandbox, args, directory, launch.env)
+      const { commandId, agentPidFile } = await runOpencodeCommand(sandbox, args, directory, key.env)
       await sql`
         UPDATE tasks SET
-          checkpoint = ${JSON.stringify({ commandId, agentPidFile, sandboxName: project.sandbox_name, directory, mode, baselineTree })}::jsonb,
+          checkpoint = ${JSON.stringify({
+            commandId,
+            agentPidFile,
+            sandboxName: project.sandbox_name,
+            directory,
+            mode,
+            provider,
+            model: modelCheck.model,
+            paid: PROVIDERS[provider].paid,
+            baselineTree,
+          })}::jsonb,
           updated_at = now()
         WHERE id = ${taskId}
       `
       await updateTaskStatus({ taskId, status: 'running' })
-      return json({ taskId, status: 'running', mode })
+      return json({ taskId, status: 'running', mode, provider, model: modelCheck.model, paid: PROVIDERS[provider].paid })
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Sandbox run failed'
       await updateTaskStatus({ taskId, status: 'failed', errorMessage: msg })

@@ -11,7 +11,6 @@ import {
   agentRuntimeFailureMessage,
   buildAgentRuntimeScript,
   parseAgentRuntimeOutput,
-  resolveAgentLaunchConfig,
 } from '../api/_lib/agent-runtime.ts'
 import { buildAgentLauncherInstallScript } from '../api/_lib/agent-process-scripts.ts'
 
@@ -162,27 +161,4 @@ test('an agent already installed under $HOME is reused without reinstalling', ()
   const state = parseAgentRuntimeOutput(stdout)
   assert.deepEqual(state, { ready: true, version: '9.9.9', location: 'user' })
   assert.equal(homeFiles.includes('npm-called'), false, 'npm must not run when the agent is already installed')
-})
-
-test('provider credentials come only from an explicit whitelist', () => {
-  const config = resolveAgentLaunchConfig({
-    ANTHROPIC_API_KEY: 'sk-ant-example',
-    OPENAI_API_KEY: '   ',
-    OPENCODE_MODEL: ' anthropic/claude-sonnet-4-6 ',
-    DATABASE_URL: 'postgres://user:pass@host/db',
-    SESSION_SECRET: 'session-secret-value',
-    GITHUB_TOKEN: 'ghp_example',
-  })
-  assert.deepEqual(config, {
-    env: { ANTHROPIC_API_KEY: 'sk-ant-example' },
-    model: 'anthropic/claude-sonnet-4-6',
-  })
-  assert.equal('DATABASE_URL' in config.env, false)
-  assert.equal('SESSION_SECRET' in config.env, false)
-  assert.equal('GITHUB_TOKEN' in config.env, false)
-})
-
-test('an unconfigured provider yields no env and no model guess', () => {
-  assert.deepEqual(resolveAgentLaunchConfig({}), { env: {}, model: null })
-  assert.deepEqual(resolveAgentLaunchConfig({ OPENAI_API_KEY: '' }), { env: {}, model: null })
 })

@@ -874,3 +874,54 @@ textarea { font: inherit; }
   color: var(--text-muted);
   font-size: 13px;
 }
+
+.provider-row {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.5rem;
+}
+
+.provider-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  flex: 1 1 140px;
+  font-size: 0.75rem;
+  opacity: 0.9;
+}
+
+.provider-field select {
+  padding: 0.4rem 0.5rem;
+  border-radius: 0.5rem;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  font: inherit;
+}
+
+.paid-consent {
+  margin-bottom: 0.5rem;
+}
+
+.paid-warning {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.75rem;
+  color: #f5c26b;
+  margin: 0 0 0.35rem;
+}
+
+.consent-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.78rem;
+}
+
+.task-meta {
+  font-size: 0.72rem;
+  opacity: 0.7;
+  margin: 0.25rem 0;
+}

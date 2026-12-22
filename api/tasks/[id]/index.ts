@@ -21,6 +21,9 @@ type Checkpoint = {
   sandboxName?: string
   directory?: string
   mode?: string
+  provider?: string
+  model?: string | null
+  paid?: boolean
   baselineTree?: string | null
   changes?: ChangeSummary
 }
@@ -137,6 +140,9 @@ const session = await getSessionFromRequest(req)
         goal: task.goal,
         status,
         mode: checkpoint.mode === 'write' ? 'write' : 'read',
+        provider: checkpoint.provider ?? null,
+        model: checkpoint.model ?? null,
+        paid: checkpoint.paid === true,
         changes: checkpoint.changes ?? null,
         error: errorMessage,
         createdAt: task.created_at,

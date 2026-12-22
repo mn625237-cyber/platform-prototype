@@ -10,6 +10,14 @@ import { parseChatMessages, type ChatMessage } from './lib/chat'
 import { deriveEngineState, ENGINE_STATE_COPY } from './lib/engine-state'
 import { asTaskChanges, changeHeadline, changeStatusLabel, changeTotals, type TaskChanges } from './lib/changes'
 import { canCancelTask, requestTaskCancel, taskOutcomeNotice } from './lib/task-control'
+import {
+  DEFAULT_PROVIDER,
+  PROVIDERS,
+  defaultModelFor,
+  providerOption,
+  requiresPaidConsent,
+  type ProviderId,
+} from './lib/providers'
 
 type CloudProject = {
   id: string
@@ -60,6 +68,11 @@ function App() {
   const [taskStatus, setTaskStatus] = useState<string | null>(null)
   const [taskMode, setTaskMode] = useState<'read' | 'write'>('read')
   const [taskChanges, setTaskChanges] = useState<TaskChanges | null>(null)
+  const [provider, setProvider] = useState<ProviderId>(DEFAULT_PROVIDER)
+  const [model, setModel] = useState<string>(defaultModelFor(DEFAULT_PROVIDER))
+  const [paidConsent, setPaidConsent] = useState(false)
+  const [taskProvider, setTaskProvider] = useState<string | null>(null)
+  const [taskModel, setTaskModel] = useState<string | null>(null)
   const [taskNotice, setTaskNotice] = useState('')
   const [blockedTaskId, setBlockedTaskId] = useState<string | null>(null)
   const [cancelling, setCancelling] = useState(false)
@@ -180,6 +193,8 @@ function App() {
         const data = await res.json()
         if (!active) return
         setTaskStatus(data.task.status)
+        if (typeof data.task.provider === 'string') setTaskProvider(data.task.provider)
+        if (typeof data.task.model === 'string') setTaskModel(data.task.model)
         if (Array.isArray(data.messages)) setMessages(parseChatMessages(data.messages))
         if (terminal.has(data.task.status)) {
           setTaskChanges(asTaskChanges(data.task.changes))
@@ -211,6 +226,10 @@ function App() {
   async function sendMessage() {
     const text = message.trim()
     if (!text || sending || !selectedProject || !isProvisioned) return
+    if (requiresPaidConsent(provider) && !paidConsent) {
+      setChatError('المزوّد المختار مدفوع. أكّد الموافقة على التكلفة قبل بدء المهمة.')
+      return
+    }
     setSending(true)
     setChatError('')
     setTaskChanges(null)
@@ -223,7 +242,15 @@ function App() {
       const res = await fetch('/api/tasks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projectId: selectedProject.id, prompt: text, idempotencyKey, mode: taskMode }),
+        body: JSON.stringify({
+          projectId: selectedProject.id,
+          prompt: text,
+          idempotencyKey,
+          mode: taskMode,
+          provider,
+          model,
+          paidConsent: requiresPaidConsent(provider) ? paidConsent : false,
+        }),
       })
       const data = await res.json()
       if ((res.status === 409 || res.status === 503) && typeof data.message === 'string') {
@@ -238,6 +265,8 @@ function App() {
       setBlockedTaskId(null)
       setCurrentTaskId(data.taskId)
       setTaskStatus(data.status)
+      setTaskProvider(typeof data.provider === 'string' ? data.provider : provider)
+      setTaskModel(typeof data.model === 'string' ? data.model : model)
     } catch (e) {
       setChatError(e instanceof Error ? e.message : 'Send failed')
       setSending(false)
@@ -533,6 +562,12 @@ function App() {
               <div className="chat-error"><AlertTriangle size={16} /><span>{chatError}</span></div>
             )}
 
+            {taskProvider && taskModel && (
+              <p className="task-meta">
+                المزوّد: {taskProvider === 'deepseek' ? 'DeepSeek (مدفوع)' : 'OpenRouter (مجاني)'} · النموذج: {taskModel}
+              </p>
+            )}
+
             {taskNotice && !chatError && (
               <div className="task-notice">{taskNotice}</div>
             )}
@@ -540,6 +575,50 @@ function App() {
             {selectedProject && sessionStatus === 'ready' && (
               <div className="composer-wrap">
                 <div className="composer">
+                  <div className="provider-row">
+                    <label className="provider-field">
+                      <span>المزوّد</span>
+                      <select
+                        value={provider}
+                        disabled={sending}
+                        onChange={(e) => {
+                          const next = e.target.value as ProviderId
+                          setProvider(next)
+                          setModel(defaultModelFor(next))
+                          setPaidConsent(false)
+                        }}
+                      >
+                        {PROVIDERS.map((option) => (
+                          <option key={option.id} value={option.id}>{option.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="provider-field">
+                      <span>النموذج</span>
+                      <select value={model} disabled={sending} onChange={(e) => setModel(e.target.value)}>
+                        {providerOption(provider).models.map((item) => (
+                          <option key={item.id} value={item.id}>{item.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  {requiresPaidConsent(provider) && (
+                    <div className="paid-consent">
+                      <p className="paid-warning">
+                        <AlertTriangle size={14} />
+                        <span>DeepSeek مزوّد مدفوع: تُحسب التكلفة على حسابك لكل طلب. لا يوجد تراجع تلقائي إلى نموذج مجاني.</span>
+                      </p>
+                      <label className="consent-row">
+                        <input
+                          type="checkbox"
+                          checked={paidConsent}
+                          disabled={sending}
+                          onChange={(e) => setPaidConsent(e.target.checked)}
+                        />
+                        <span>أوافق على التكلفة المحتملة لهذه المهمة</span>
+                      </label>
+                    </div>
+                  )}
                   <div className="mode-switch" role="group" aria-label="وضع المهمة">
                     <button
                       type="button"

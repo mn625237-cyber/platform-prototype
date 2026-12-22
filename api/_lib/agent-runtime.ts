@@ -77,23 +77,3 @@ export function agentRuntimeFailureMessage(state: AgentRuntimeState): string {
   const detail = 'detail' in state && state.detail ? ` التفاصيل: ${state.detail}` : ''
   return `تعذّر تجهيز الوكيل (${AGENT_BINARY}) داخل البيئة: ${reason}${detail}`
 }
-
-/** Provider credentials are read from the server environment, never baked into the sandbox. */
-export const AGENT_PROVIDER_ENV_KEYS = ['OPENROUTER_API_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY'] as const
-
-export type AgentLaunchConfig = {
-  env: Record<string, string>
-  model: string | null
-}
-
-export function resolveAgentLaunchConfig(source: Record<string, string | undefined>): AgentLaunchConfig {
-  const env: Record<string, string> = {}
-  for (const key of AGENT_PROVIDER_ENV_KEYS) {
-    const value = source[key]
-    if (typeof value === 'string' && value.trim().length > 0) env[key] = value
-  }
-  const model = typeof source.OPENCODE_MODEL === 'string' && source.OPENCODE_MODEL.trim().length > 0
-    ? source.OPENCODE_MODEL.trim()
-    : null
-  return { env, model }
-}
