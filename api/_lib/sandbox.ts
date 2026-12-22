@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { Sandbox } from '@vercel/sandbox'
 import { buildAgentLauncherInstallScript, buildAgentPaths } from './agent-process-scripts.js'
+import { extractCommandId } from './command-id.js'
 
 export type SandboxRunResult = { commandId: string; agentPidFile: string | null }
 
@@ -49,8 +50,7 @@ export async function runOpencodeCommand(
     ? await sandbox.runCommand({ cmd: 'setsid', args: [scriptPath, ...args], detached: true, ...(env ? { env } : {}) })
     : await sandbox.runCommand({ cmd: scriptPath, args, detached: true, ...(env ? { env } : {}) })
 
-  const id = (cmd as { id?: string; commandId?: string }).id
-    ?? (cmd as { id?: string; commandId?: string }).commandId
+  const id = extractCommandId(cmd)
   if (!id) throw new Error('Sandbox returned no command id')
   // Without setsid the group is shared with the runner, so scoped killing and
   // verification are impossible: do not advertise a pid file we cannot trust.
