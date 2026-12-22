@@ -1,7 +1,16 @@
-import { getSessionFromRequest } from '../_lib/auth.js'
-import { listUserRepos } from '../_lib/github.js'
+import { getSessionFromRequest, reauthRequired } from '../_lib/auth.js'
+import { isGitHubAuthError, listUserRepos, type RepoSummary } from '../_lib/github.js'
 import { getSql } from '../_lib/db.js'
 import { json, unauthorized, serverError } from '../_lib/http.js'
+
+async function loadUserRepos(token: string): Promise<RepoSummary[] | Response> {
+  try {
+    return await listUserRepos(token)
+  } catch (e) {
+    if (isGitHubAuthError(e)) return reauthRequired()
+    return serverError(e instanceof Error ? e.message : 'Failed to list repositories')
+  }
+}
 
 type DbProject = {
   id: string
@@ -17,8 +26,11 @@ export async function GET(req: Request): Promise<Response> {
 const session = await getSessionFromRequest(req)
   if (!session) return unauthorized()
 
+  const loaded = await loadUserRepos(session.gh_token)
+  if (loaded instanceof Response) return loaded
+  const repos = loaded
+
   try {
-    const repos = await listUserRepos(session.gh_token)
     const sql = getSql()
     const rows = (await sql`
       SELECT id, repo_full_name, repo_id, sandbox_name, directory, opencode_session_id, provisioned_at

@@ -23,7 +23,7 @@ type CloudProject = {
 
 type UIProject = CloudProject & { displayName: string; color: string }
 type NavKey = 'chat' | 'projects' | 'tools' | 'activity' | 'settings'
-type SessionStatus = 'loading' | 'ready' | 'needs-provision' | 'no-project' | 'unknown'
+type SessionStatus = 'loading' | 'ready' | 'needs-provision' | 'no-project' | 'unknown' | 'reauth'
 type AuthStatus = 'loading' | 'authenticated' | 'unauthenticated'
 
 const PROJECT_COLORS = ['#3b82f6', '#22c55e', '#f59e0b', '#a78bfa', '#06b6d4', '#ec4899']
@@ -47,6 +47,7 @@ function App() {
   const [projects, setProjects] = useState<UIProject[]>([])
   const [projectsLoading, setProjectsLoading] = useState(false)
   const [projectsError, setProjectsError] = useState('')
+  const [reauthRequired, setReauthRequired] = useState(false)
 
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [message, setMessage] = useState('')
@@ -68,6 +69,7 @@ function App() {
 
   const sessionStatus: SessionStatus =
     projectsLoading && !selectedProject ? 'loading'
+    : reauthRequired ? 'reauth'
     : projectsError && !selectedProject ? 'unknown'
     : !selectedProjectId ? 'no-project'
     : !selectedProject ? 'unknown'
@@ -100,19 +102,26 @@ function App() {
 
   useEffect(() => {
     if (authStatus !== 'authenticated') return
+    if (reauthRequired) return
     let active = true
     async function load() {
       setProjectsLoading(true)
       try {
         const res = await fetch('/api/projects')
-        if (!res.ok) throw new Error('Failed to load projects')
-        const data = await res.json()
+        const payload = (await res.json().catch(() => null)) as { projects?: CloudProject[]; error?: string } | null
         if (!active) return
-        const list: UIProject[] = (data.projects || []).map(toUIProject)
+        if (res.status === 401 && payload?.error === 'reauth_required') {
+          setReauthRequired(true)
+          setProjects([])
+          setProjectsError('انتهت صلاحية الوصول إلى GitHub. أعد تسجيل الدخول للمتابعة.')
+          return
+        }
+        if (!res.ok) throw new Error('load failed')
+        const list: UIProject[] = (payload?.projects || []).map(toUIProject)
         setProjects(list)
         setProjectsError('')
-      } catch (e) {
-        if (active) setProjectsError(e instanceof Error ? e.message : 'load failed')
+      } catch {
+        if (active) setProjectsError('تعذّر تحميل المشروعات. تحقق من الاتصال ثم أعد المحاولة.')
       } finally {
         if (active) setProjectsLoading(false)
       }
@@ -120,7 +129,7 @@ function App() {
     void load()
     const timer = window.setInterval(load, 60000)
     return () => { active = false; window.clearInterval(timer) }
-  }, [authStatus])
+  }, [authStatus, reauthRequired])
 
   useEffect(() => {
     let active = true
@@ -216,16 +225,23 @@ function App() {
     setProvisionError('')
     try {
       const res = await fetch(`/api/projects/${encodeURIComponent(selectedProject.id)}/provision`, { method: 'POST' })
+      if (res.status === 401) {
+        setReauthRequired(true)
+        setProvisionError('')
+        setProjects([])
+        setProjectsError('انتهت صلاحية الوصول إلى GitHub. أعد تسجيل الدخول للمتابعة.')
+        return
+      }
       const data = await res.json()
-      if (!res.ok || !data.provisioned) throw new Error(data.error || 'Provision failed')
+      if (!res.ok || !data.provisioned) throw new Error('provision rejected')
       const pr = await fetch('/api/projects')
       if (pr.ok) {
         const pd = await pr.json()
         const list: UIProject[] = (pd.projects || []).map(toUIProject)
         setProjects(list)
       }
-    } catch (e) {
-      setProvisionError(e instanceof Error ? e.message : 'Provision failed')
+    } catch {
+      setProvisionError('تعذّر تجهيز المشروع. تحقق من الاتصال ثم أعد المحاولة.')
     } finally {
       setProvisioning(false)
     }
@@ -320,6 +336,9 @@ function App() {
           <div className="project-list">
             {projectsLoading && <div className="hint">جارٍ تحميل المشروعات...</div>}
             {projectsError && <div className="hint error">{projectsError}</div>}
+            {reauthRequired && (
+              <a className="btn-secondary" href="/api/auth/login" style={{ textDecoration: 'none', marginTop: 8 }}>إعادة تسجيل الدخول</a>
+            )}
             {projects.length === 0 && !projectsLoading && !projectsError && <div className="hint">لا توجد مستودعات.</div>}
             {projects.map((project) => (
               <button
@@ -358,6 +377,15 @@ function App() {
 
         {activeNav === 'chat' && (
           <section className="chat-screen">
+            {sessionStatus === 'reauth' && (
+              <div className="state-card error">
+                <AlertTriangle size={22} />
+                <strong>انتهت صلاحية الوصول إلى GitHub</strong>
+                <p>سجّل الدخول من جديد لمتابعة العمل. لن تُعاد المحاولة تلقائيًا حتى تسجّل الدخول.</p>
+                <a className="btn-secondary" href="/api/auth/login" style={{ textDecoration: 'none' }}>إعادة تسجيل الدخول</a>
+              </div>
+            )}
+
             {sessionStatus === 'loading' && (
               <div className="state-card loading">
                 <span className="spinner" />
@@ -475,6 +503,9 @@ function App() {
             </div>
             {projectsLoading && <div className="hint">جارٍ تحميل المشروعات...</div>}
             {projectsError && <div className="hint error">{projectsError}</div>}
+            {reauthRequired && (
+              <a className="btn-secondary" href="/api/auth/login" style={{ textDecoration: 'none', marginTop: 8 }}>إعادة تسجيل الدخول</a>
+            )}
             <div className="project-grid">
               {projects.map((p) => (
                 <div key={p.id} className={`project-card ${selectedProjectId === p.id ? 'selected' : ''}`}>

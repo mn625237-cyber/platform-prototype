@@ -14,6 +14,11 @@ export function createUserClient(ghToken: string): Octokit {
   return new Octokit({ auth: ghToken, userAgent: 'platform-prototype/0.1' })
 }
 
+export function isGitHubAuthError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  return (error as { status?: unknown }).status === 401
+}
+
 export async function listUserRepos(ghToken: string, perPage = 100): Promise<RepoSummary[]> {
   const octo = createUserClient(ghToken)
   const all: RepoSummary[] = []

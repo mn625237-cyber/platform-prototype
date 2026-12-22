@@ -1,9 +1,18 @@
-import { getSessionFromRequest } from '../../_lib/auth.js'
-import { listUserRepos } from '../../_lib/github.js'
+import { getSessionFromRequest, reauthRequired } from '../../_lib/auth.js'
+import { isGitHubAuthError, listUserRepos, type RepoSummary } from '../../_lib/github.js'
 import { getSql } from '../../_lib/db.js'
 import { createProjectSandbox } from '../../_lib/sandbox.js'
 import { json, badRequest, unauthorized, serverError, originOk } from '../../_lib/http.js'
 import crypto from 'node:crypto'
+
+async function loadUserRepos(token: string): Promise<RepoSummary[] | Response> {
+  try {
+    return await listUserRepos(token)
+  } catch (e) {
+    if (isGitHubAuthError(e)) return reauthRequired()
+    return serverError(e instanceof Error ? e.message : 'Failed to list repositories')
+  }
+}
 
 export const config = { runtime: 'nodejs' as const }
 
@@ -27,11 +36,12 @@ if (!originOk(req)) return badRequest('Invalid origin')
   if (!repoId) return badRequest('Invalid project id format')
   const projectId = `github-${repoId}`
 
-  try {
-    const repos = await listUserRepos(session.gh_token)
-    const repo = repos.find((r) => r.id === repoId)
-    if (!repo) return badRequest('Repository not found')
+  const loaded = await loadUserRepos(session.gh_token)
+  if (loaded instanceof Response) return loaded
+  const repo = loaded.find((r) => r.id === repoId)
+  if (!repo) return badRequest('Repository not found')
 
+  try {
     const sql = getSql()
     const userRows = (await sql`
       INSERT INTO users (github_user_id, login)

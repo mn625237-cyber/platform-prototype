@@ -41,6 +41,7 @@ export async function verifySession(jwt: string): Promise<SessionPayload | null>
     if (!Number.isFinite(sub)) return null
     if (typeof payload.login !== 'string') return null
     if (typeof payload.gh_token !== 'string') return null
+    if (payload.gh_token.trim().length === 0) return null
     return { sub, login: payload.login, gh_token: payload.gh_token }
   } catch {
     return null
@@ -66,6 +67,17 @@ export function buildSessionCookie(jwt: string): string {
 
 export function buildLogoutCookie(): string {
   return `${SESSION_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`
+}
+
+export function reauthRequired(): Response {
+  return new Response(JSON.stringify({ error: 'reauth_required' }), {
+    status: 401,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'set-cookie': buildLogoutCookie(),
+    },
+  })
 }
 
 export async function getSessionFromRequest(req: Request): Promise<SessionPayload | null> {
