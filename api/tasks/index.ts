@@ -1,8 +1,24 @@
 import { getSessionFromRequest } from '../_lib/auth.js'
 import { getSql } from '../_lib/db.js'
-import { getSandboxByName, runOpencodeCommand } from '../_lib/sandbox.js'
-import { buildOpencodeArgs, buildReadPrompt } from '../_lib/opencode.js'
-import { createTask, updateTaskStatus, addMessage } from '../_lib/tasks.js'
+import { getSandboxByName, runOpencodeCommand, runShellCapture } from '../_lib/sandbox.js'
+import { buildOpencodeArgs, buildReadPrompt, buildWritePrompt, normalizeTaskMode } from '../_lib/opencode.js'
+import { validateAgentModel } from '../_lib/agent-model.js'
+import {
+  agentRuntimeFailureMessage,
+  buildAgentRuntimeScript,
+  parseAgentRuntimeOutput,
+  resolveAgentLaunchConfig,
+} from '../_lib/agent-runtime.js'
+import { buildSnapshotScript, parseSnapshotTree } from '../_lib/changes.js'
+import {
+  activeTaskConflictBody,
+  createTask,
+  duplicateKeyBody,
+  guardMissingBody,
+  needsAttentionBody,
+  updateTaskStatus,
+  addMessage,
+} from '../_lib/tasks.js'
 import { json, badRequest, unauthorized, serverError, originOk, readJson } from '../_lib/http.js'
 
 export const config = { runtime: 'nodejs' as const }
@@ -11,6 +27,7 @@ type CreateBody = {
   projectId: string
   prompt: string
   idempotencyKey: string
+  mode?: string
 }
 
 export async function POST(req: Request): Promise<Response> {
@@ -24,48 +41,99 @@ if (!originOk(req)) return badRequest('Invalid origin')
   }
   if (body.prompt.length > 20000) return badRequest('Prompt too long')
 
+  const mode = normalizeTaskMode(body.mode)
+
   try {
     const sql = getSql()
     const rows = (await sql`
-      SELECT id, sandbox_name, directory, opencode_session_id
-      FROM projects WHERE id = ${body.projectId} LIMIT 1
+      SELECT p.id, p.sandbox_name, p.directory, p.opencode_session_id
+      FROM projects p
+      JOIN users u ON u.id = p.user_id
+      WHERE p.id = ${body.projectId} AND u.github_user_id = ${session.sub}
+      LIMIT 1
     `) as { id: string; sandbox_name: string | null; directory: string | null; opencode_session_id: string | null }[]
     const project = rows[0]
     if (!project) return badRequest('Project not provisioned')
-    if (!project.sandbox_name || !project.opencode_session_id) return badRequest('Project missing sandbox or session')
+    if (!project.sandbox_name) return badRequest('Project missing sandbox')
 
     const createResult = await createTask({
       projectId: body.projectId,
       goal: body.prompt,
       idempotencyKey: body.idempotencyKey,
     })
-    if (!createResult.created && createResult.task.status !== 'queued') {
-      return json({ taskId: createResult.task.id, status: createResult.task.status, deduplicated: true })
+    switch (createResult.kind) {
+      case 'guard_missing':
+        return json(guardMissingBody(createResult.detail), { status: 503 })
+      case 'duplicate_key':
+        return json(duplicateKeyBody(), { status: 409 })
+      case 'busy':
+        return json(activeTaskConflictBody(createResult.activeTaskId), { status: 409 })
+      case 'needs_attention':
+        return json(needsAttentionBody(createResult.activeTaskId), { status: 409 })
+      case 'replay':
+        // Same idempotency key, still active: never launch a second agent run.
+        return json({ taskId: createResult.task.id, status: createResult.task.status, deduplicated: true })
+      case 'created':
+        break
     }
 
     const taskId = createResult.task.id
     await addMessage({ projectId: body.projectId, taskId, role: 'user', text: body.prompt })
 
     try {
-      const sandbox = await getSandboxByName(project.sandbox_name)
-      const args = buildOpencodeArgs({
-        prompt: buildReadPrompt(body.prompt),
-        sessionId: project.opencode_session_id,
-        mode: 'read',
+      const launch = resolveAgentLaunchConfig(process.env)
+      const modelCheck = validateAgentModel({
+        mode,
+        model: launch.model,
+        hasOpenRouterKey: Boolean(launch.env.OPENROUTER_API_KEY),
       })
-      const { commandId } = await runOpencodeCommand(sandbox, args, project.directory || '/workspaces/repo')
+      if (!modelCheck.ok) {
+        await updateTaskStatus({ taskId, status: 'failed', errorMessage: modelCheck.reason })
+        return json({ taskId, status: 'failed', mode, error: modelCheck.reason }, { status: 502 })
+      }
+
+      const sandbox = await getSandboxByName(project.sandbox_name)
+      const directory = project.directory || '/workspaces/repo'
+
+      // The agent CLI is not part of every sandbox image; install/verify it
+      // before spending the task on a command that would fail instantly.
+      const runtimeProbe = await runShellCapture(sandbox, buildAgentRuntimeScript())
+      const runtime = parseAgentRuntimeOutput(runtimeProbe.stdout)
+      if (!runtime.ready) {
+        const msg = agentRuntimeFailureMessage(runtime)
+        await updateTaskStatus({ taskId, status: 'failed', errorMessage: msg })
+        return json({ taskId, status: 'failed', mode, error: msg }, { status: 502 })
+      }
+      // Baseline must be taken before the agent runs so the summary covers this
+      // task only, not edits left uncommitted by earlier tasks.
+      let baselineTree: string | null = null
+      if (mode === 'write') {
+        try {
+          const snapshot = await runShellCapture(sandbox, buildSnapshotScript(directory, `/tmp/pb-base-${taskId}.index`))
+          baselineTree = parseSnapshotTree(snapshot.stdout)
+        } catch {
+          baselineTree = null
+        }
+      }
+      const args = buildOpencodeArgs({
+        prompt: mode === 'read' ? buildReadPrompt(body.prompt) : buildWritePrompt(body.prompt),
+        sessionId: project.opencode_session_id,
+        mode,
+        model: launch.model,
+      })
+      const { commandId, agentPidFile } = await runOpencodeCommand(sandbox, args, directory, launch.env)
       await sql`
         UPDATE tasks SET
-          checkpoint = ${JSON.stringify({ commandId, sandboxName: project.sandbox_name, directory: project.directory })}::jsonb,
+          checkpoint = ${JSON.stringify({ commandId, agentPidFile, sandboxName: project.sandbox_name, directory, mode, baselineTree })}::jsonb,
           updated_at = now()
         WHERE id = ${taskId}
       `
       await updateTaskStatus({ taskId, status: 'running' })
-      return json({ taskId, status: 'running' })
+      return json({ taskId, status: 'running', mode })
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Sandbox run failed'
       await updateTaskStatus({ taskId, status: 'failed', errorMessage: msg })
-      return json({ taskId, status: 'failed', error: msg }, { status: 502 })
+      return json({ taskId, status: 'failed', mode, error: msg }, { status: 502 })
     }
   } catch (e) {
     return serverError(e instanceof Error ? e.message : 'Task creation failed')

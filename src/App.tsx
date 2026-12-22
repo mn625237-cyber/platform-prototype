@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import './App.css'
 import {
-  Activity, AlertTriangle, ArrowUp, Bot, FolderKanban,
-  LogOut, Menu, MessageSquare, Mic, Monitor, Moon, Paperclip,
-  Settings, Sparkles, Sun, Wrench, X,
+  Activity, AlertTriangle, ArrowUp, Bot, Eye, FileDiff, FolderKanban,
+  LogOut, Menu, MessageSquare, Mic, Monitor, Moon, Paperclip, Play,
+  Settings, Sparkles, Square, Sun, Wrench, X,
 } from 'lucide-react'
 import { applyResolvedTheme, useResolvedTheme, useThemeMode } from './theme'
 import { parseChatMessages, type ChatMessage } from './lib/chat'
 import { deriveEngineState, ENGINE_STATE_COPY } from './lib/engine-state'
+import { asTaskChanges, changeHeadline, changeStatusLabel, changeTotals, type TaskChanges } from './lib/changes'
+import { canCancelTask, requestTaskCancel, taskOutcomeNotice } from './lib/task-control'
 
 type CloudProject = {
   id: string
@@ -56,6 +58,12 @@ function App() {
 
   const [currentTaskId, setCurrentTaskId] = useState<string | null>(null)
   const [taskStatus, setTaskStatus] = useState<string | null>(null)
+  const [taskMode, setTaskMode] = useState<'read' | 'write'>('read')
+  const [taskChanges, setTaskChanges] = useState<TaskChanges | null>(null)
+  const [taskNotice, setTaskNotice] = useState('')
+  const [blockedTaskId, setBlockedTaskId] = useState<string | null>(null)
+  const [cancelling, setCancelling] = useState(false)
+  const [messagesVersion, setMessagesVersion] = useState(0)
 
   const [provisioning, setProvisioning] = useState(false)
   const [provisionError, setProvisionError] = useState('')
@@ -135,7 +143,12 @@ function App() {
     let active = true
     async function load() {
       if (!selectedProjectId || sessionStatus !== 'ready') {
-        if (active) setMessages([])
+        if (active) {
+          setMessages([])
+          setTaskChanges(null)
+          setTaskNotice('')
+          setBlockedTaskId(null)
+        }
         return
       }
       try {
@@ -144,11 +157,12 @@ function App() {
         const data = await res.json()
         if (!active) return
         setMessages(parseChatMessages(data.messages))
+        setTaskChanges(asTaskChanges(data.changes))
       } catch { /* ignore */ }
     }
     void load()
     return () => { active = false }
-  }, [selectedProjectId, sessionStatus])
+  }, [selectedProjectId, sessionStatus, messagesVersion])
 
   useEffect(() => {
     if (!currentTaskId) return
@@ -168,6 +182,8 @@ function App() {
         setTaskStatus(data.task.status)
         if (Array.isArray(data.messages)) setMessages(parseChatMessages(data.messages))
         if (terminal.has(data.task.status)) {
+          setTaskChanges(asTaskChanges(data.task.changes))
+          setTaskNotice(taskOutcomeNotice({ status: data.task.status, error: data.task.error ?? null }))
           setSending(false)
           setCurrentTaskId(null)
           setTaskStatus(null)
@@ -197,6 +213,7 @@ function App() {
     if (!text || sending || !selectedProject || !isProvisioned) return
     setSending(true)
     setChatError('')
+    setTaskChanges(null)
 
     const idempotencyKey = (typeof crypto !== 'undefined' && 'randomUUID' in crypto)
       ? crypto.randomUUID()
@@ -206,16 +223,48 @@ function App() {
       const res = await fetch('/api/tasks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projectId: selectedProject.id, prompt: text, idempotencyKey }),
+        body: JSON.stringify({ projectId: selectedProject.id, prompt: text, idempotencyKey, mode: taskMode }),
       })
       const data = await res.json()
+      if ((res.status === 409 || res.status === 503) && typeof data.message === 'string') {
+        setChatError(data.message)
+        if (typeof data.activeTaskId === 'string') setBlockedTaskId(data.activeTaskId)
+        setSending(false)
+        return
+      }
       if (!res.ok) throw new Error(data.error || 'Send failed')
       setMessage('')
+      setTaskNotice('')
+      setBlockedTaskId(null)
       setCurrentTaskId(data.taskId)
       setTaskStatus(data.status)
     } catch (e) {
       setChatError(e instanceof Error ? e.message : 'Send failed')
       setSending(false)
+    }
+  }
+
+  async function cancelTask(taskId: string) {
+    if (cancelling) return
+    setCancelling(true)
+    setChatError('')
+    try {
+      const outcome = await requestTaskCancel(taskId)
+      if (outcome.kind === 'cancelled') {
+        if (currentTaskId === taskId) {
+          setCurrentTaskId(null)
+          setTaskStatus(null)
+          setSending(false)
+        }
+        setBlockedTaskId(null)
+        setTaskNotice('أُلغيت المهمة وتوقف الوكيل.')
+        setMessagesVersion((value) => value + 1)
+        return
+      }
+      // Still running (or the stop is not proven yet): the task keeps the project.
+      setChatError(outcome.message)
+    } finally {
+      setCancelling(false)
     }
   }
 
@@ -265,6 +314,7 @@ function App() {
     setChatError('')
     setCurrentTaskId(null)
     setTaskStatus(null)
+    setTaskChanges(null)
     setSending(false)
   }
 
@@ -304,6 +354,8 @@ function App() {
   }
 
   const isTaskRunning = sending || Boolean(currentTaskId) || taskStatus === 'running' || taskStatus === 'queued'
+  const cancelTargetTaskId = currentTaskId ?? blockedTaskId
+  const showCancel = Boolean(cancelTargetTaskId) && canCancelTask(taskStatus)
 
   return (
     <div className="app-shell" dir="rtl">
@@ -454,13 +506,63 @@ function App() {
               </div>
             )}
 
+            {taskChanges && sessionStatus === 'ready' && (
+              <div className="changes-card">
+                <div className="changes-head">
+                  <FileDiff size={16} />
+                  <strong>{changeHeadline(taskChanges)}</strong>
+                  {changeTotals(taskChanges) && <span className="changes-total">{changeTotals(taskChanges)}</span>}
+                </div>
+                {taskChanges.files.length > 0 && (
+                  <ul className="changes-list">
+                    {taskChanges.files.map((file) => (
+                      <li key={`${file.status}-${file.path}`}>
+                        <span className={`change-status ${file.status}`}>{changeStatusLabel(file.status)}</span>
+                        <code>{file.path}</code>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {taskChanges.truncated && (
+                  <p className="hint">تُعرض أول {taskChanges.files.length} ملفات فقط.</p>
+                )}
+              </div>
+            )}
+
             {chatError && (
               <div className="chat-error"><AlertTriangle size={16} /><span>{chatError}</span></div>
+            )}
+
+            {taskNotice && !chatError && (
+              <div className="task-notice">{taskNotice}</div>
             )}
 
             {selectedProject && sessionStatus === 'ready' && (
               <div className="composer-wrap">
                 <div className="composer">
+                  <div className="mode-switch" role="group" aria-label="وضع المهمة">
+                    <button
+                      type="button"
+                      className={`mode-btn ${taskMode === 'read' ? 'active' : ''}`}
+                      aria-pressed={taskMode === 'read'}
+                      onClick={() => setTaskMode('read')}
+                      disabled={sending}
+                    >
+                      <Eye size={14} /><span>تحليل فقط</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`mode-btn ${taskMode === 'write' ? 'active' : ''}`}
+                      aria-pressed={taskMode === 'write'}
+                      onClick={() => setTaskMode('write')}
+                      disabled={sending}
+                    >
+                      <Play size={14} /><span>تنفيذ وتعديل</span>
+                    </button>
+                  </div>
+                  {taskMode === 'write' && (
+                    <p className="mode-hint">سيعدّل الوكيل ملفات المشروع داخل البيئة السحابية. لا يُنفّذ commit أو push.</p>
+                  )}
                   <textarea
                     ref={textareaRef}
                     value={message}
@@ -477,6 +579,19 @@ function App() {
                     }}
                   />
                   <div className="composer-bar">
+                    {showCancel && (
+                      <button
+                        type="button"
+                        className="cancel-btn"
+                        onClick={() => void cancelTask(cancelTargetTaskId as string)}
+                        disabled={cancelling}
+                        aria-label={cancelling ? 'جارٍ إيقاف المهمة' : 'إيقاف المهمة'}
+                        title={cancelling ? 'جارٍ إيقاف المهمة' : 'إيقاف المهمة'}
+                      >
+                        <Square size={16} />
+                        <span>{cancelling ? 'جارٍ الإيقاف...' : 'إيقاف المهمة'}</span>
+                      </button>
+                    )}
                     <button className="icon-btn" aria-label="إرفاق ملف (قريبًا)" title="قريبًا" disabled><Paperclip size={18} /></button>
                     <button className="icon-btn" aria-label="إدخال صوتي (قريبًا)" title="قريبًا" disabled><Mic size={18} /></button>
                     <button

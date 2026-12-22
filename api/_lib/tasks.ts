@@ -1,47 +1,41 @@
 import { getSql } from './db.js'
+import { probeTaskCommand } from './sandbox-probe.js'
+import {
+  createGuardedTask,
+  createSqlTaskStore,
+  type CreateTaskOutcome,
+  type TaskRow,
+  type TaskStatus,
+} from './task-guard.js'
 
-export type TaskRow = {
-  id: string
-  idempotency_key: string
-  project_id: string
-  goal: string
-  status: string
-  checkpoint: unknown
-  error_message: string | null
-  created_at: string
-  updated_at: string
-  started_at: string | null
-  finished_at: string | null
-}
-
-export type TaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
-
-export type CreateTaskResult =
-  | { created: true; task: TaskRow }
-  | { created: false; task: TaskRow }
+export {
+  ACTIVE_TASK_INDEX_NAME,
+  activeTaskConflictBody,
+  createGuardedTask,
+  createSqlTaskStore,
+  duplicateKeyBody,
+  guardMissingBody,
+  isTerminalStatus,
+  needsAttentionBody,
+  validateActiveTaskIndexState,
+  type CreateTaskOutcome,
+  type ActiveTaskIndexState,
+  type IndexReadiness,
+  type LivenessState,
+  type TaskRow,
+  type TaskStatus,
+  type TaskStore,
+} from './task-guard.js'
 
 export async function createTask(params: {
   projectId: string
   goal: string
   idempotencyKey: string
-}): Promise<CreateTaskResult> {
-  const sql = getSql()
-  const inserted = (await sql`
-    INSERT INTO tasks (project_id, goal, idempotency_key, status)
-    VALUES (${params.projectId}, ${params.goal}, ${params.idempotencyKey}, 'queued')
-    ON CONFLICT (idempotency_key) DO NOTHING
-    RETURNING id, idempotency_key, project_id, goal, status, checkpoint, error_message,
-              created_at, updated_at, started_at, finished_at
-  `) as TaskRow[]
-  if (inserted.length === 1) return { created: true, task: inserted[0] }
-  const existing = (await sql`
-    SELECT id, idempotency_key, project_id, goal, status, checkpoint, error_message,
-           created_at, updated_at, started_at, finished_at
-    FROM tasks WHERE idempotency_key = ${params.idempotencyKey}
-    LIMIT 1
-  `) as TaskRow[]
-  if (existing.length === 0) throw new Error('Task vanished after conflict')
-  return { created: false, task: existing[0] }
+}): Promise<CreateTaskOutcome> {
+  return createGuardedTask(params, {
+    store: createSqlTaskStore(getSql()),
+    probe: (task) => probeTaskCommand(task.checkpoint),
+  })
 }
 
 export async function getTaskById(taskId: string): Promise<TaskRow | null> {
@@ -50,6 +44,20 @@ export async function getTaskById(taskId: string): Promise<TaskRow | null> {
     SELECT id, idempotency_key, project_id, goal, status, checkpoint, error_message,
            created_at, updated_at, started_at, finished_at
     FROM tasks WHERE id = ${taskId}
+    LIMIT 1
+  `) as TaskRow[]
+  return rows[0] ?? null
+}
+
+export async function getTaskForUser(taskId: string, githubUserId: number): Promise<TaskRow | null> {
+  const sql = getSql()
+  const rows = (await sql`
+    SELECT t.id, t.idempotency_key, t.project_id, t.goal, t.status, t.checkpoint, t.error_message,
+           t.created_at, t.updated_at, t.started_at, t.finished_at
+    FROM tasks t
+    JOIN projects p ON p.id = t.project_id
+    JOIN users u ON u.id = p.user_id
+    WHERE t.id = ${taskId} AND u.github_user_id = ${githubUserId}
     LIMIT 1
   `) as TaskRow[]
   return rows[0] ?? null

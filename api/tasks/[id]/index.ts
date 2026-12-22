@@ -1,12 +1,29 @@
 import { getSessionFromRequest } from '../../_lib/auth.js'
-import { getTaskById, listMessages, updateTaskStatus } from '../../_lib/tasks.js'
-import { getSandboxByName, getCommandStatus } from '../../_lib/sandbox.js'
+import { getTaskForUser, listMessages, updateTaskStatus } from '../../_lib/tasks.js'
+import { classifyAgentResult } from '../../_lib/agent-result.js'
+import { parseAgentEvents } from '../../_lib/opencode-events.js'
+import { getSandboxByName, getCommandStatus, runShellCapture } from '../../_lib/sandbox.js'
+import {
+  buildSnapshotScript,
+  buildTreeDiffScript,
+  isTreeHash,
+  parseSnapshotTree,
+  summarizeChanges,
+  type ChangeSummary,
+} from '../../_lib/changes.js'
 import { getSql } from '../../_lib/db.js'
 import { json, badRequest, unauthorized, notFound, serverError } from '../../_lib/http.js'
 
 export const config = { runtime: 'nodejs' as const }
 
-type Checkpoint = { commandId?: string; sandboxName?: string; directory?: string }
+type Checkpoint = {
+  commandId?: string
+  sandboxName?: string
+  directory?: string
+  mode?: string
+  baselineTree?: string | null
+  changes?: ChangeSummary
+}
 
 export async function GET(req: Request): Promise<Response> {
 const session = await getSessionFromRequest(req)
@@ -18,33 +35,87 @@ const session = await getSessionFromRequest(req)
   if (!taskId) return badRequest('Missing task id')
 
   try {
-    const task = await getTaskById(taskId)
+    const task = await getTaskForUser(taskId, session.sub)
     if (!task) return notFound('Task not found')
 
+    const checkpoint = (task.checkpoint || {}) as Checkpoint
     let status = task.status
     let errorMessage = task.error_message
 
     if (status === 'running') {
-      const cp = (task.checkpoint || {}) as Checkpoint
-      if (cp.commandId && cp.sandboxName) {
+      if (checkpoint.commandId && checkpoint.sandboxName) {
         try {
-          const sandbox = await getSandboxByName(cp.sandboxName)
-          const cmdStatus = await getCommandStatus(sandbox, cp.commandId)
+          const sandbox = await getSandboxByName(checkpoint.sandboxName)
+          const cmdStatus = await getCommandStatus(sandbox, checkpoint.commandId)
           if (!cmdStatus.running) {
-            if (cmdStatus.exitCode === 0) {
+            const events = parseAgentEvents(cmdStatus.stdout)
+            const agentResult = classifyAgentResult({
+              exitCode: cmdStatus.exitCode,
+              stdout: cmdStatus.stdout,
+              stderr: cmdStatus.stderr,
+              eventErrors: events.errors,
+            })
+            if (agentResult.ok) {
               status = 'completed'
               await updateTaskStatus({ taskId, status: 'completed' })
-              if (cmdStatus.stdout.trim()) {
-                const sql = getSql()
+              const sql = getSql()
+              if (events.sessionId) {
+                // Keep the real session so the next task continues the same one.
+                await sql`
+                  UPDATE projects SET opencode_session_id = ${events.sessionId}, updated_at = now()
+                  WHERE id = ${task.project_id}
+                `
+              } else {
+                const stored = (await sql`
+                  SELECT opencode_session_id FROM projects WHERE id = ${task.project_id}
+                `) as { opencode_session_id: string | null }[]
+                if (!stored[0]?.opencode_session_id) {
+                  events.errors.push('لم نتمكن من استخراج معرّف جلسة OpenCode من مخرجات المهمة؛ ستبدأ المهمة التالية بجلسة جديدة.')
+                }
+              }
+              const assistantText = [events.text, ...events.errors].filter(Boolean).join('\n\n')
+              if (assistantText) {
                 await sql`
                   INSERT INTO messages (project_id, task_id, role, text)
-                  VALUES (${task.project_id}, ${taskId}, 'assistant', ${cmdStatus.stdout.slice(0, 20000)})
+                  VALUES (${task.project_id}, ${taskId}, 'assistant', ${assistantText.slice(0, 20000)})
                 `
+              }
+              if (checkpoint.mode === 'write' && isTreeHash(checkpoint.baselineTree)) {
+                try {
+                  const directory = checkpoint.directory || '/workspaces/repo'
+                  const snapshot = await runShellCapture(
+                    sandbox,
+                    buildSnapshotScript(directory, `/tmp/pb-after-${taskId}.index`),
+                  )
+                  const headTree = parseSnapshotTree(snapshot.stdout)
+                  if (headTree) {
+                    const nameStatus = await runShellCapture(
+                      sandbox,
+                      buildTreeDiffScript({ directory, baseTree: checkpoint.baselineTree, headTree, format: 'name-status' }),
+                    )
+                    const numStat = await runShellCapture(
+                      sandbox,
+                      buildTreeDiffScript({ directory, baseTree: checkpoint.baselineTree, headTree, format: 'numstat' }),
+                    )
+                    checkpoint.changes = summarizeChanges({
+                      nameStatusText: nameStatus.stdout,
+                      numStatText: numStat.stdout,
+                    })
+                    await updateTaskStatus({ taskId, status: 'completed', checkpoint })
+                  }
+                } catch {
+                  // Change collection is best-effort; the task itself already succeeded.
+                }
               }
             } else {
               status = 'failed'
-              errorMessage = `Command exited with code ${cmdStatus.exitCode}`
-              await updateTaskStatus({ taskId, status: 'failed', errorMessage, checkpoint: { stderr: cmdStatus.stderr.slice(0, 1000) } })
+              errorMessage = agentResult.reason
+              await updateTaskStatus({
+                taskId,
+                status: 'failed',
+                errorMessage,
+                checkpoint: { ...checkpoint, stderr: cmdStatus.stderr.slice(0, 1000) },
+              })
             }
           }
         } catch (e) {
@@ -65,6 +136,8 @@ const session = await getSessionFromRequest(req)
         projectId: task.project_id,
         goal: task.goal,
         status,
+        mode: checkpoint.mode === 'write' ? 'write' : 'read',
+        changes: checkpoint.changes ?? null,
         error: errorMessage,
         createdAt: task.created_at,
         startedAt: task.started_at,

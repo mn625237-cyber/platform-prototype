@@ -1,5 +1,7 @@
 import { getSessionFromRequest } from '../../_lib/auth.js'
-import { getTaskById, updateTaskStatus } from '../../_lib/tasks.js'
+import { getTaskForUser, updateTaskStatus } from '../../_lib/tasks.js'
+import { cancelPendingBody, resolveCancellation } from '../../_lib/task-cancel.js'
+import { probeTaskCommand, stopTaskCommand } from '../../_lib/sandbox-probe.js'
 import { json, badRequest, unauthorized, notFound, serverError, originOk } from '../../_lib/http.js'
 
 export const config = { runtime: 'nodejs' as const }
@@ -15,13 +17,26 @@ if (!originOk(req)) return badRequest('Invalid origin')
   if (!taskId) return badRequest('Missing task id')
 
   try {
-    const task = await getTaskById(taskId)
+    const task = await getTaskForUser(taskId, session.sub)
     if (!task) return notFound('Task not found')
-    if (task.status === 'completed' || task.status === 'failed') {
-      return json({ ok: true, status: task.status, note: 'already finalized' })
+    if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') {
+      return json({ ok: true, status: task.status, note: 'already finalized', confirmed: true })
     }
-    await updateTaskStatus({ taskId, status: 'cancelled' })
-    return json({ ok: true, status: 'cancelled' })
+
+    const outcome = await resolveCancellation(
+      { status: task.status, started_at: task.started_at ?? null, checkpoint: task.checkpoint },
+      {
+        probe: () => probeTaskCommand(task.checkpoint),
+        stop: async () => {
+          const stopped = await stopTaskCommand(task.checkpoint)
+          if (stopped !== 'stopped' && stopped !== 'gone') throw new Error('stop unconfirmed')
+        },
+        markCancelled: () => updateTaskStatus({ taskId, status: 'cancelled' }),
+      },
+    )
+
+    if (outcome.ok) return json({ ok: true, status: outcome.status, confirmed: true })
+    return json(cancelPendingBody(outcome), { status: 409 })
   } catch (e) {
     return serverError(e instanceof Error ? e.message : 'Cancel failed')
   }

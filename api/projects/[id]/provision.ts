@@ -52,16 +52,27 @@ if (!originOk(req)) return badRequest('Invalid origin')
     const userId = userRows[0].id
 
     const sandboxName = `proj-${repoId}-${crypto.randomBytes(6).toString('hex')}`
-    const opencodeSessionId = crypto.randomUUID()
     const sandbox = await createProjectSandbox({ name: sandboxName, vcpus: 2 })
 
     const directory = '/workspaces/repo'
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo.full_name)) {
+      return badRequest('Unsupported repository name')
+    }
     const cloneUrl = `https://x-access-token:${session.gh_token}@github.com/${repo.full_name}.git`
+    const cleanRemote = `https://github.com/${repo.full_name}.git`
+    // The clone URL carries the user token; the token is removed again so the
+    // sandbox can neither push to the remote nor read the credential from .git/config.
     const cloneScript = `set -e
 mkdir -p /workspaces
-if [ -d "${directory}/.git" ]; then echo ALREADY_CLONED; else
-  git clone "${cloneUrl}" "${directory}" 2>&1 | tail -5
+if [ ! -d "${directory}/.git" ]; then
+  git clone "${cloneUrl}" "${directory}" 2>&1 | tail -5 || true
 fi
+if [ -d "${directory}/.git" ]; then
+  git -C "${directory}" remote set-url origin "${cleanRemote}" >/dev/null 2>&1 || true
+  git -C "${directory}" config --local --unset-all credential.helper >/dev/null 2>&1 || true
+fi
+echo "---"
+git -C "${directory}" remote get-url origin 2>&1 || true
 echo "---"
 ls -la "${directory}" 2>&1 | head -5
 echo "---"
@@ -81,11 +92,10 @@ git -C "${directory}" rev-parse --abbrev-ref HEAD 2>&1 || true
 
     await sql`
       INSERT INTO projects (id, user_id, repo_full_name, repo_id, default_branch, sandbox_name, directory, opencode_session_id, provisioned_at)
-      VALUES (${projectId}, ${userId}, ${repo.full_name}, ${repo.id}, ${repo.default_branch}, ${sandboxName}, ${directory}, ${opencodeSessionId}, now())
+      VALUES (${projectId}, ${userId}, ${repo.full_name}, ${repo.id}, ${repo.default_branch}, ${sandboxName}, ${directory}, NULL, now())
       ON CONFLICT (id) DO UPDATE SET
         sandbox_name = EXCLUDED.sandbox_name,
         directory = EXCLUDED.directory,
-        opencode_session_id = EXCLUDED.opencode_session_id,
         provisioned_at = now(),
         updated_at = now()
     `
@@ -95,7 +105,8 @@ git -C "${directory}" rev-parse --abbrev-ref HEAD 2>&1 || true
       projectId,
       sandboxName,
       directory,
-      opencodeSessionId,
+      // A session id only exists after the agent actually runs; nothing is invented here.
+      opencodeSessionId: null,
       clonePreview: cloneStatus,
     })
   } catch (e) {

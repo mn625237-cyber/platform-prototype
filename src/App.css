@@ -566,6 +566,108 @@ textarea { font: inherit; }
 .send-btn:disabled { opacity: 0.4; }
 
 /* ==========================================================
+   Task mode switch + change summary
+   ========================================================== */
+.mode-switch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 4px 0;
+}
+.mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  transition: background var(--transition), color var(--transition), border-color var(--transition);
+}
+.mode-btn:hover:not(:disabled) { background: var(--surface-2); }
+.mode-btn.active {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+.mode-btn:disabled { opacity: 0.6; cursor: default; }
+.mode-hint {
+  font-size: 11px;
+  color: var(--warning);
+  padding: 2px 8px 0;
+  line-height: 1.5;
+}
+
+.changes-card {
+  margin: 0 12px 8px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.changes-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text);
+}
+.changes-head svg { color: var(--accent); }
+.changes-total {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  margin-inline-start: auto;
+}
+.changes-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.changes-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+}
+.changes-list code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.change-status {
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+.change-status.new,
+.change-status.added { color: var(--success); }
+.change-status.deleted { color: var(--danger); }
+.change-status.modified,
+.change-status.renamed { color: var(--accent); }
+
+/* ==========================================================
    Projects / Settings / Placeholder screens
    ========================================================== */
 .projects-screen,
@@ -739,4 +841,36 @@ textarea { font: inherit; }
 @media (max-height: 520px) and (orientation: landscape) {
   :root { --topbar-height: 48px; }
   .empty-hero { padding: 12px; }
+}
+
+/* Task controls --------------------------------------------------------- */
+.cancel-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  background: transparent;
+  color: var(--danger);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  transition: background var(--transition), border-color var(--transition);
+}
+
+.cancel-btn:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: var(--danger);
+}
+
+.cancel-btn:disabled { opacity: 0.55; }
+
+.task-notice {
+  margin: 8px 14px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  font-size: 13px;
 }
