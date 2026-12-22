@@ -1,5 +1,6 @@
 import { getSessionFromRequest } from '../../_lib/auth.js'
 import { getTaskForUser, listMessages, updateTaskStatus } from '../../_lib/tasks.js'
+import { redactSecrets } from '../../_lib/redact.js'
 import { classifyAgentResult } from '../../_lib/agent-result.js'
 import { parseAgentEvents } from '../../_lib/opencode-events.js'
 import { getSandboxByName, getCommandStatus, runShellCapture } from '../../_lib/sandbox.js'
@@ -112,12 +113,18 @@ const session = await getSessionFromRequest(req)
               }
             } else {
               status = 'failed'
-              errorMessage = agentResult.reason
+              errorMessage = redactSecrets(agentResult.reason, [process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY])
               await updateTaskStatus({
                 taskId,
                 status: 'failed',
                 errorMessage,
-                checkpoint: { ...checkpoint, stderr: cmdStatus.stderr.slice(0, 1000) },
+                checkpoint: {
+                  ...checkpoint,
+                  stderr: redactSecrets(cmdStatus.stderr.slice(0, 1000), [
+                    process.env.OPENROUTER_API_KEY,
+                    process.env.DEEPSEEK_API_KEY,
+                  ]),
+                },
               })
             }
           }

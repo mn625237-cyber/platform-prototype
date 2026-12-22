@@ -14,10 +14,12 @@ import {
   DEFAULT_PROVIDER,
   PROVIDERS,
   defaultModelFor,
+  modelLabel,
+  modelsFor,
   providerOption,
   requiresPaidConsent,
   type ProviderId,
-} from './lib/providers'
+} from './lib/models'
 
 type CloudProject = {
   id: string
@@ -227,7 +229,7 @@ function App() {
     const text = message.trim()
     if (!text || sending || !selectedProject || !isProvisioned) return
     if (requiresPaidConsent(provider) && !paidConsent) {
-      setChatError('المزوّد المختار مدفوع. أكّد الموافقة على التكلفة قبل بدء المهمة.')
+      setChatError('DeepSeek مزوّد مدفوع حسب الاستخدام. أكّد الموافقة على هذه المهمة قبل التشغيل.')
       return
     }
     setSending(true)
@@ -569,9 +571,10 @@ function App() {
               <div className="chat-error"><AlertTriangle size={16} /><span>{chatError}</span></div>
             )}
 
-            {taskProvider && taskModel && (
+            {taskModel && (
               <p className="task-meta">
-                المزوّد: {taskProvider === 'deepseek' ? 'DeepSeek (مدفوع)' : 'OpenRouter (مجاني)'} · النموذج: {taskModel}
+                {providerOption((taskProvider === 'deepseek' ? 'deepseek' : 'openrouter') as ProviderId).label} ·{' '}
+                {modelLabel((taskProvider === 'deepseek' ? 'deepseek' : 'openrouter') as ProviderId, taskModel)}
               </p>
             )}
 
@@ -603,7 +606,7 @@ function App() {
                     <label className="provider-field">
                       <span>النموذج</span>
                       <select value={model} disabled={sending} onChange={(e) => setModel(e.target.value)}>
-                        {providerOption(provider).models.map((item) => (
+                        {modelsFor(provider).map((item) => (
                           <option key={item.id} value={item.id}>{item.label}</option>
                         ))}
                       </select>
@@ -613,7 +616,10 @@ function App() {
                     <div className="paid-consent">
                       <p className="paid-warning">
                         <AlertTriangle size={14} />
-                        <span>DeepSeek مزوّد مدفوع: تُحسب التكلفة على حسابك لكل طلب. لا يوجد تراجع تلقائي إلى نموذج مجاني.</span>
+                        <span>
+                          DeepSeek المباشر مدفوع حسب الاستخدام على حسابك في DeepSeek (وليس عبر OpenRouter).
+                          لا يوجد تحويل تلقائي إلى مزوّد آخر عند الفشل.
+                        </span>
                       </p>
                       <label className="consent-row">
                         <input
@@ -622,7 +628,7 @@ function App() {
                           disabled={sending}
                           onChange={(e) => setPaidConsent(e.target.checked)}
                         />
-                        <span>أوافق على التكلفة المحتملة لهذه المهمة</span>
+                        <span>أوافق على تكلفة هذه المهمة فقط</span>
                       </label>
                     </div>
                   )}

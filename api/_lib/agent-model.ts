@@ -9,8 +9,6 @@ export type ProviderSpec = {
   /** DeepSeek bills per token; OpenRouter is used only through :free models. */
   paid: boolean
   modelPrefix: string
-  /** Where the default model id comes from, when the provider has one. */
-  defaultModelEnv: string | null
 }
 
 export const PROVIDERS: Record<ProviderId, ProviderSpec> = {
@@ -20,7 +18,6 @@ export const PROVIDERS: Record<ProviderId, ProviderSpec> = {
     envKey: 'OPENROUTER_API_KEY',
     paid: false,
     modelPrefix: 'openrouter/',
-    defaultModelEnv: 'OPENCODE_MODEL',
   },
   deepseek: {
     id: 'deepseek',
@@ -28,39 +25,66 @@ export const PROVIDERS: Record<ProviderId, ProviderSpec> = {
     envKey: 'DEEPSEEK_API_KEY',
     paid: true,
     modelPrefix: 'deepseek/',
-    defaultModelEnv: null,
   },
 }
 
 export const DEFAULT_PROVIDER: ProviderId = 'openrouter'
 
-/** Models listed for the deepseek provider in the OpenCode (models.dev) catalog. */
-export const DEEPSEEK_MODELS: readonly string[] = [
-  'deepseek/deepseek-v4-pro',
-  'deepseek/deepseek-v4-flash',
-  'deepseek/deepseek-v4-flash-vision-exp',
-  'deepseek/deepseek-flash',
+export type ProviderModel = { id: string; label: string; note?: string }
+
+/**
+ * Free models of the OpenRouter gateway. Extension point: add an id only after
+ * GET https://openrouter.ai/api/v1/models lists it with a `:free` suffix and a
+ * zero price. Tests enforce the `:free` rule, unique ids and that DEFAULT_MODEL
+ * is listed, so a wrong entry fails the suite instead of reaching a paid model.
+ */
+export const FREE_MODELS: readonly ProviderModel[] = [
+  { id: 'z-ai/glm-5.3:free', label: 'GLM 5.3 Free' },
+  { id: 'recursive/flint-v1.1:free', label: 'Flint 1.1 Free' },
+  { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra Free' },
+  { id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL Free' },
 ]
 
-/** Free OpenRouter ids verified against GET /api/v1/models (tools + zero price). */
-export const OPENROUTER_FREE_MODELS: readonly string[] = [
-  'openrouter/z-ai/glm-5.3:free',
-  'openrouter/recursive/flint-v1.1:free',
-  'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+/** Direct DeepSeek provider, taken from the OpenCode catalog (models.dev). */
+export const DEEPSEEK_MODELS: readonly ProviderModel[] = [
+  { id: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash', note: '0.15 / 0.60 لكل مليون توكن' },
+  { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro', note: '0.66 / 1.98 لكل مليون توكن' },
+  { id: 'deepseek-flash', label: 'DeepSeek Flash', note: '0.15 / 0.60 لكل مليون توكن' },
+  {
+    id: 'deepseek-v4-flash-vision-exp',
+    label: 'DeepSeek V4 Flash Vision (تجريبي)',
+    note: '0.15 / 0.60 لكل مليون توكن',
+  },
 ]
+
+export const DEFAULT_MODEL = FREE_MODELS[0].id
 
 export function parseProviderId(value: unknown): ProviderId | null {
-  if (value === 'openrouter' || value === 'deepseek') return value
-  return null
+  return value === 'openrouter' || value === 'deepseek' ? value : null
 }
 
-export function isProviderId(value: unknown): value is ProviderId {
-  return parseProviderId(value) !== null
+export function modelsFor(provider: ProviderId): readonly ProviderModel[] {
+  return provider === 'openrouter' ? FREE_MODELS : DEEPSEEK_MODELS
+}
+
+export function defaultModelFor(provider: ProviderId): string {
+  return modelsFor(provider)[0].id
+}
+
+/** Accepts the bare catalog id or the CLI form with the provider prefix. */
+export function normalizeModel(provider: ProviderId, model: string): string {
+  const prefix = PROVIDERS[provider].modelPrefix
+  const trimmed = model.trim()
+  return trimmed.startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed
+}
+
+export function toCliModel(provider: ProviderId, model: string): string {
+  return `${PROVIDERS[provider].modelPrefix}${model}`
 }
 
 /**
- * Only the selected provider's key is handed to the sandbox: a DeepSeek task
- * never sees the OpenRouter key and vice versa.
+ * Only the selected provider's key is handed to the sandbox, so a DeepSeek run
+ * never sees the OpenRouter key and the other way round.
  */
 export function resolveProviderKey(
   provider: ProviderId,
@@ -74,37 +98,16 @@ export function resolveProviderKey(
   return { env: {}, hasKey: false }
 }
 
-export function defaultModelFor(
-  provider: ProviderId,
-  source: Record<string, string | undefined>,
-): string | null {
-  const envName = PROVIDERS[provider].defaultModelEnv
-  if (!envName) return null
-  const value = source[envName]
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
-}
-
 export type ModelCheck =
-  | { ok: true; model: string | null }
+  | { ok: true; provider: ProviderId; model: string; cliModel: string; paid: boolean }
   | { ok: false; reason: string }
 
-const OPENROUTER_FREE = /^openrouter\/[A-Za-z0-9][A-Za-z0-9._/-]*:free$/
-
-export function isOpenRouterModel(model: string): boolean {
-  return model.startsWith('openrouter/')
-}
-
-export function isOpenRouterFreeModel(model: string): boolean {
-  return OPENROUTER_FREE.test(model)
-}
-
-export function isDeepseekModel(model: string): boolean {
-  return DEEPSEEK_MODELS.includes(model)
-}
+const ROUTER_ALIASES = new Set(['free', 'auto'])
 
 /**
- * Fail closed: a task runs only with an explicit model that belongs to the
- * selected provider. Nothing here falls back to another provider or model.
+ * Fail closed: a task runs only with a model that belongs to the selected
+ * provider, and a paid provider needs an explicit per-task consent. Nothing
+ * here falls back to another provider or to a cheaper model.
  */
 export function validateAgentModel(params: {
   mode: AgentMode
@@ -116,49 +119,59 @@ export function validateAgentModel(params: {
   const { mode, provider, model, hasKey, paidConsent } = params
   const spec = PROVIDERS[provider]
 
-  // Analysis runs may rely on the provider's own default, as before.
-  if (!model && mode === 'read') return { ok: true, model: null }
-
+  // Analysis runs may rely on the provider default, as before.
   if (!model) {
+    if (mode === 'read') {
+      return { ok: true, provider, model: '', cliModel: '', paid: spec.paid }
+    }
     return {
       ok: false,
-      reason:
-        provider === 'openrouter'
-          ? 'مهام الكتابة تتطلب تحديد نموذج OpenRouter مجاني ينتهي بـ :free (OPENCODE_MODEL)، ولا يُسمح بالاختيار التلقائي.'
-          : 'اختر نموذج DeepSeek صريحًا من القائمة؛ لا يوجد اختيار تلقائي للنموذج.',
+      reason: 'مهام الكتابة تتطلب اختيار نموذج صريح من القائمة؛ لا يوجد اختيار تلقائي للنموذج.',
     }
   }
 
-  if (!model.startsWith(spec.modelPrefix)) {
-    return {
-      ok: false,
-      reason: `النموذج ${model} لا يتبع المزوّد المختار (${spec.label}). لا يُسمح بخلط المزوّدين.`,
-    }
-  }
+  const bare = normalizeModel(provider, model)
 
   if (provider === 'openrouter') {
-    if (!isOpenRouterFreeModel(model)) {
+    if (ROUTER_ALIASES.has(bare)) {
       return {
         ok: false,
-        reason: `المعرّف ${model} ليس نموذجًا مجانيًا على OpenRouter. يُقبل فقط openrouter/<vendor>/<model>:free.`,
+        reason: `لا يُسمح بالمعرّف openrouter/${bare} لأنه يترك اختيار النموذج لـOpenRouter. اختر نموذجًا صريحًا.`,
       }
     }
-    if (!hasKey) return { ok: false, reason: 'لم يُضبط OPENROUTER_API_KEY، ولا يمكن تشغيل مهمة بمزوّد OpenRouter.' }
-    return { ok: true, model }
+    if (!bare.endsWith(':free')) {
+      return {
+        ok: false,
+        reason: `النموذج ${bare} مدفوع. يُقبل فقط نموذج مجاني ينتهي بـ :free، ولا يوجد تحويل تلقائي إلى نموذج مدفوع.`,
+      }
+    }
+    if (!FREE_MODELS.some((entry) => entry.id === bare)) {
+      return {
+        ok: false,
+        reason: `النموذج ${bare} غير متاح ضمن النماذج المجانية المعتمدة. المتاح: ${FREE_MODELS.map((m) => m.id).join('، ')}.`,
+      }
+    }
+  } else {
+    if (!DEEPSEEK_MODELS.some((entry) => entry.id === bare)) {
+      return {
+        ok: false,
+        reason: `النموذج ${bare} غير موجود في كتالوج OpenCode لمزوّد DeepSeek. المتاح: ${DEEPSEEK_MODELS.map((m) => m.id).join('، ')}.`,
+      }
+    }
+    if (!paidConsent) {
+      return {
+        ok: false,
+        reason: 'DeepSeek مزوّد مدفوع حسب الاستخدام. اختیار المزوّد لا يعني الموافقة؛ يلزم تأكيد الموافقة لهذه المهمة قبل التشغيل.',
+      }
+    }
   }
 
-  if (!isDeepseekModel(model)) {
+  if (!hasKey) {
     return {
       ok: false,
-      reason: `النموذج ${model} غير موجود في كتالوج OpenCode لمزوّد DeepSeek. المتاح: ${DEEPSEEK_MODELS.join('، ')}.`,
+      reason: `لم يُضبط ${spec.envKey}، ولا يمكن تشغيل مهمة بمزوّد ${spec.label}.`,
     }
   }
-  if (!hasKey) return { ok: false, reason: 'لم يُضبط DEEPSEEK_API_KEY، ولا يمكن تشغيل مهمة بمزوّد DeepSeek.' }
-  if (spec.paid && !paidConsent) {
-    return {
-      ok: false,
-      reason: 'DeepSeek مزوّد مدفوع. اختر المزوّد لا يعني الموافقة على الإنفاق؛ يلزم تأكيد الموافقة على التكلفة قبل بدء المهمة.',
-    }
-  }
-  return { ok: true, model }
+
+  return { ok: true, provider, model: bare, cliModel: toCliModel(provider, bare), paid: spec.paid }
 }

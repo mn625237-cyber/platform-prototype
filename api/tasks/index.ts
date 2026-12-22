@@ -10,6 +10,7 @@ import {
   resolveProviderKey,
   validateAgentModel,
 } from '../_lib/agent-model.js'
+import { redactSecrets } from '../_lib/redact.js'
 import {
   agentRuntimeFailureMessage,
   buildAgentRuntimeScript,
@@ -55,8 +56,10 @@ if (!originOk(req)) return badRequest('Invalid origin')
     return badRequest('مزوّد غير معروف. المتاح: openrouter أو deepseek.')
   }
   const provider = parseProviderId(body.provider) ?? DEFAULT_PROVIDER
-  const model = (body.model ?? '').trim() || defaultModelFor(provider, process.env)
+  const envModel = provider === 'openrouter' ? (process.env.OPENCODE_MODEL ?? '').trim() : ''
+  const model = (body.model ?? '').trim() || envModel || defaultModelFor(provider)
   const key = resolveProviderKey(provider, process.env)
+  // Consent is per task and never stored: the next DeepSeek run asks again.
   const modelCheck = validateAgentModel({
     mode,
     provider,
@@ -132,7 +135,7 @@ if (!originOk(req)) return badRequest('Invalid origin')
         prompt: mode === 'read' ? buildReadPrompt(body.prompt) : buildWritePrompt(body.prompt),
         sessionId: project.opencode_session_id,
         mode,
-        model: modelCheck.model,
+        model: modelCheck.ok ? modelCheck.cliModel : null,
       })
       const { commandId, agentPidFile } = await runOpencodeCommand(sandbox, args, directory, key.env)
       await sql`
@@ -144,18 +147,29 @@ if (!originOk(req)) return badRequest('Invalid origin')
             directory,
             mode,
             provider,
-            model: modelCheck.model,
-            paid: PROVIDERS[provider].paid,
+            model: modelCheck.ok ? modelCheck.model : null,
+            paid: modelCheck.ok ? modelCheck.paid : PROVIDERS[provider].paid,
             baselineTree,
           })}::jsonb,
           updated_at = now()
         WHERE id = ${taskId}
       `
       await updateTaskStatus({ taskId, status: 'running' })
-      return json({ taskId, status: 'running', mode, provider, model: modelCheck.model, paid: PROVIDERS[provider].paid })
+      return json({
+        taskId,
+        status: 'running',
+        mode,
+        provider,
+        model: modelCheck.ok ? modelCheck.model : null,
+        paid: modelCheck.ok ? modelCheck.paid : PROVIDERS[provider].paid,
+      })
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Sandbox run failed'
-      await updateTaskStatus({ taskId, status: 'failed', errorMessage: msg })
+      await updateTaskStatus({
+        taskId,
+        status: 'failed',
+        errorMessage: redactSecrets(msg, [process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY]),
+      })
       return json({ taskId, status: 'failed', mode, error: msg }, { status: 502 })
     }
   } catch (e) {
