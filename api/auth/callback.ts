@@ -7,6 +7,7 @@ import {
   readStateFromRequest,
 } from '../_lib/oauth-state.js'
 import { getAuthenticatedUser } from '../_lib/github.js'
+import { buildTokenExchangeBody, readOAuthRedirectUri, requestHostMatches } from '../_lib/oauth-config.js'
 import { badRequest, serverError } from '../_lib/http.js'
 
 type TokenResponse = {
@@ -49,6 +50,12 @@ const url = new URL(req.url)
   if (!code) return badRequest('Missing code')
   if (!state || !stateCookie || state !== stateCookie) return badRequest('Invalid state')
 
+  const redirect = readOAuthRedirectUri()
+  if (!redirect.ok) return serverError(redirect.error)
+  if (redirect.value && !requestHostMatches(redirect.value, url.toString())) {
+    return badRequest('Redirect host mismatch')
+  }
+
   const clientId = process.env.GITHUB_OAUTH_CLIENT_ID
   const clientSecret = process.env.GITHUB_OAUTH_CLIENT_SECRET
   const allowedId = Number(process.env.ALLOWED_GITHUB_USER_ID || '')
@@ -58,7 +65,7 @@ const url = new URL(req.url)
   const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
     method: 'POST',
     headers: { accept: 'application/json', 'content-type': 'application/json' },
-    body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
+    body: JSON.stringify(buildTokenExchangeBody({ clientId, clientSecret, code, redirectUri: redirect.value })),
   })
   if (!tokenRes.ok) return serverError('Token exchange failed')
   const tokenJson = (await tokenRes.json()) as TokenResponse
