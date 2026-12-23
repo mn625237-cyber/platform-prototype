@@ -3,6 +3,7 @@ import {
   addMessage,
   getTaskForUser,
   listMessages,
+  markRunUnconfirmed,
   markTerminalTask,
   updateFinalCheckpoint,
   updateTaskStatus,
@@ -41,6 +42,12 @@ import {
   decideTaskTimeout,
 } from '../../_lib/task-timeout.js'
 import { planCancelAfterAttempt } from '../../_lib/task-cancel-flow.js'
+import {
+  classifyCommandLookupError,
+  decideRunAction,
+  type CommandRead,
+  type SandboxRead,
+} from '../../_lib/run-observation.js'
 import { getSql } from '../../_lib/db.js'
 import { json, badRequest, unauthorized, notFound, serverError } from '../../_lib/http.js'
 
@@ -75,18 +82,109 @@ function commandExitProofFrom(
   return { kind: 'command_exited', launchId: checkpoint.launchId ?? null, commandId: checkpoint.commandId }
 }
 
-async function commandExitProof(
-  commandId: string,
-  checkpoint: Checkpoint,
-): Promise<{ kind: 'command_exited'; launchId: string | null; commandId: string } | null> {
-  if (!checkpoint.sandboxName) return null
+const RUN_UNVERIFIED_MESSAGE =
+  'توقّفت محاولة الوكيل دون نتيجة مقروءة، لكن تعذّر إثبات إيقاف عملية التنفيذ — المهمة تبقى محجوزة حتى يُثبت الإيقاف.'
+const RUN_GONE_MESSAGE =
+  'انتهى تنفيذ الوكيل دون إرجاع نتيجة (سجل الأمر لم يعد موجودًا في بيئة التنفيذ)، فأُنهيت المهمة كفاشلة.'
+const RUN_SANDBOX_DOWN_MESSAGE =
+  'انتهت بيئة التنفيذ قبل أن يُغلق سجل الأمر، فأُنهيت المهمة كفاشلة.'
+
+/**
+ * Closes a run that cannot be read, or explains why it stays `running`.
+ *
+ * Priority is the P0 order: an authoritative absence (the sandbox no longer has
+ * the exec, or the sandbox itself is stopped) is a reliable stop proof; a
+ * transport failure or a timeout is not, so the row keeps its reservation and the
+ * user is told instead of hearing nothing.
+ */
+type ExecRecord =
+  | {
+      command: 'exited' | 'running'
+      cmdStatus: Awaited<ReturnType<typeof getCommandStatus>>
+      sandbox: SandboxRead
+      sandboxHandle: Awaited<ReturnType<typeof getSandboxByName>>
+    }
+  | { command: 'absent' | 'unknown'; sandbox: SandboxRead }
+
+/**
+ * Reads the one record that decides the run, keeping "the sandbox says it does
+ * not exist" apart from "the sandbox could not answer".
+ */
+async function readExecRecord(checkpoint: Checkpoint): Promise<ExecRecord> {
+  if (!checkpoint.sandboxName || !checkpoint.commandId) return { command: 'unknown', sandbox: 'unknown' }
+  let sandbox: Awaited<ReturnType<typeof getSandboxByName>>
   try {
-    const sandbox = await getSandboxByName(checkpoint.sandboxName)
-    const cmdStatus = await getCommandStatus(sandbox, commandId)
-    return commandExitProofFrom(cmdStatus, checkpoint)
-  } catch {
-    return null
+    sandbox = await getSandboxByName(checkpoint.sandboxName)
+  } catch (e) {
+    return { command: 'unknown', sandbox: classifyCommandLookupError(e) === 'absent' ? 'down' : 'unknown' }
   }
+  try {
+    const cmdStatus = await getCommandStatus(sandbox, checkpoint.commandId)
+    return {
+      command: cmdStatus.running ? 'running' : 'exited',
+      cmdStatus,
+      sandbox: 'up',
+      sandboxHandle: sandbox,
+    }
+  } catch (e) {
+    return { command: classifyCommandLookupError(e) === 'absent' ? 'absent' : 'unknown', sandbox: 'up' }
+  }
+}
+
+async function settleUnreadableRun(params: {
+  taskId: string
+  projectId: string
+  userId: number
+  checkpoint: Checkpoint
+  command: CommandRead
+  sandbox: SandboxRead
+  timeoutExpired: boolean
+}): Promise<{ status: string | null; errorMessage: string | null }> {
+  const action = decideRunAction({
+    command: params.command,
+    sandbox: params.sandbox,
+    timeoutExpired: params.timeoutExpired,
+  })
+
+  if (action.kind === 'fail' && params.checkpoint.commandId) {
+    const message = action.proof === 'sandbox_down' ? RUN_SANDBOX_DOWN_MESSAGE : RUN_GONE_MESSAGE
+    const finished = await markTerminalTask({
+      taskId: params.taskId,
+      target: 'failed',
+      proof:
+        action.proof === 'sandbox_down'
+          ? { kind: 'sandbox_down' }
+          : {
+              kind: 'command_gone',
+              launchId: params.checkpoint.launchId ?? null,
+              commandId: params.checkpoint.commandId,
+            },
+      errorMessage: message,
+    })
+    if (finished.ok) {
+      await addMessage({ projectId: params.projectId, taskId: params.taskId, role: 'system', text: message })
+      return { status: 'failed', errorMessage: message }
+    }
+    const current = await getTaskForUser(params.taskId, params.userId)
+    return { status: current?.status ?? null, errorMessage: current?.error_message ?? null }
+  }
+
+  if (action.kind === 'notice') {
+    const message = action.reason === 'stop_unconfirmed' ? STOP_UNCONFIRMED_MESSAGE : RUN_UNVERIFIED_MESSAGE
+    // The flag flips inside the UPDATE, so of two concurrent polls only one is
+    // told it was first: the chat gets exactly one notice per run.
+    const first = await markRunUnconfirmed({
+      taskId: params.taskId,
+      errorMessage: message,
+      checkpoint: params.checkpoint,
+    })
+    if (first) {
+      await addMessage({ projectId: params.projectId, taskId: params.taskId, role: 'system', text: message })
+    }
+    return { status: 'running', errorMessage: message }
+  }
+
+  return { status: null, errorMessage: null }
 }
 
 /**
@@ -218,45 +316,103 @@ const session = await getSessionFromRequest(req)
           proof = 'unknown'
         }
         if (decideStopOutcome(proof) === 'failed' && checkpoint.commandId) {
-          // The stop is only a failure once the command itself is known to have
-          // exited; a proven empty probe alone is not enough.
-          const exit = await commandExitProof(checkpoint.commandId, checkpoint)
-          const finished = exit
-            ? await markTerminalTask({
+          // The stop is only a failure once the exec itself is known to be over:
+          // an exited command, a command the sandbox no longer has, or a stopped
+          // sandbox. A proven empty probe next to a phantom command is not enough.
+          const record = await readExecRecord(checkpoint)
+          if (record.command === 'exited') {
+            const exit = commandExitProofFrom(record.cmdStatus, checkpoint)
+            const finished = exit
+              ? await markTerminalTask({
+                  taskId,
+                  target: 'failed',
+                  proof: exit,
+                  errorMessage: TIMEOUT_MESSAGE,
+                })
+              : { ok: false as const, reason: 'command-not-exited' }
+            if (finished.ok) {
+              await addMessage({ projectId: task.project_id, taskId, role: 'system', text: TIMEOUT_MESSAGE })
+              status = 'failed'
+              errorMessage = TIMEOUT_MESSAGE
+            } else {
+              const settled = await settleUnreadableRun({
                 taskId,
-                target: 'failed',
-                proof: exit,
-                errorMessage: TIMEOUT_MESSAGE,
+                projectId: task.project_id,
+                userId: session.sub,
+                checkpoint,
+                command: 'unknown',
+                sandbox: 'up',
+                timeoutExpired: true,
               })
-            : { ok: false as const, reason: 'command-not-exited' }
-          if (finished.ok) {
-            await addMessage({ projectId: task.project_id, taskId, role: 'system', text: TIMEOUT_MESSAGE })
-            status = 'failed'
-            errorMessage = TIMEOUT_MESSAGE
+              if (settled.status !== null) status = settled.status
+              if (settled.errorMessage !== null) errorMessage = settled.errorMessage
+            }
           } else {
-            await updateTaskStatus({
+            const settled = await settleUnreadableRun({
               taskId,
-              status: 'running',
-              errorMessage: STOP_UNCONFIRMED_MESSAGE,
-              checkpoint: { ...checkpoint, stopUnconfirmed: true },
-              expectedStatuses: ['running'],
+              projectId: task.project_id,
+              userId: session.sub,
+              checkpoint,
+              command: record.command,
+              sandbox: record.sandbox,
+              timeoutExpired: true,
             })
-            errorMessage = STOP_UNCONFIRMED_MESSAGE
+            if (settled.status !== null) status = settled.status
+            if (settled.errorMessage !== null) errorMessage = settled.errorMessage
           }
         } else {
-          await updateTaskStatus({
+          // The stop could not be proven: the row keeps its reservation, and the
+          // user is told once instead of watching a silent `running` forever.
+          const first = await markRunUnconfirmed({
             taskId,
-            status: 'running',
             errorMessage: STOP_UNCONFIRMED_MESSAGE,
-            checkpoint: { ...checkpoint, stopUnconfirmed: true },
-            expectedStatuses: ['running'],
+            checkpoint,
           })
           errorMessage = STOP_UNCONFIRMED_MESSAGE
+          if (first) {
+            await addMessage({
+              projectId: task.project_id,
+              taskId,
+              role: 'system',
+              text: STOP_UNCONFIRMED_MESSAGE,
+            })
+          }
         }
+      } else if (!checkpoint.commandId || !checkpoint.sandboxName) {
+        // No exec reference to read: nothing can be proven, so the row keeps its
+        // reservation and says so once instead of polling in silence.
+        const settled = await settleUnreadableRun({
+          taskId,
+          projectId: task.project_id,
+          userId: session.sub,
+          checkpoint,
+          command: 'unknown',
+          sandbox: 'unknown',
+          timeoutExpired: false,
+        })
+        if (settled.status !== null) status = settled.status
+        if (settled.errorMessage !== null) errorMessage = settled.errorMessage
       } else if (checkpoint.commandId && checkpoint.sandboxName) {
+        const record = await readExecRecord(checkpoint)
+        const readable = record.command === 'exited' || record.command === 'running' ? record : null
+        if (!readable) {
+          // Nothing readable: the helper either proves an absence (and fails the
+          // row) or keeps it running with a visible reason.
+          const settled = await settleUnreadableRun({
+            taskId,
+            projectId: task.project_id,
+            userId: session.sub,
+            checkpoint,
+            command: record.command,
+            sandbox: record.sandbox,
+            timeoutExpired: timeout.expired,
+          })
+          if (settled.status !== null) status = settled.status
+          if (settled.errorMessage !== null) errorMessage = settled.errorMessage
+        } else {
+        const sandbox = readable.sandboxHandle
+        const cmdStatus = readable.cmdStatus
         try {
-          const sandbox = await getSandboxByName(checkpoint.sandboxName)
-          const cmdStatus = await getCommandStatus(sandbox, checkpoint.commandId)
           if (!cmdStatus.running) {
             const events = parseAgentEvents(cmdStatus.stdout)
             const agentResult = classifyAgentResult({
@@ -521,19 +677,21 @@ const session = await getSessionFromRequest(req)
               }
             }
           }
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : 'Sandbox check failed'
-          if (/not found|does not exist/i.test(msg)) {
-            errorMessage = 'Sandbox session ended'
-            // The sandbox is unreadable: nothing can be proven about the agent,
-            // so the row keeps its active status and the message says so.
-            await updateTaskStatus({
-              taskId,
-              status: 'running',
-              errorMessage,
-              checkpoint: { ...checkpoint, stopUnconfirmed: true },
-              expectedStatuses: ['running'],
-            })
+        } catch {
+          // The record was readable but something after it was not (a snapshot,
+          // a diff, a message write). Nothing about the agent changed, so the
+          // row is never failed here — and the user is told, never left silent.
+          const settled = await settleUnreadableRun({
+            taskId,
+            projectId: task.project_id,
+            userId: session.sub,
+            checkpoint,
+            command: 'unknown',
+            sandbox: 'up',
+            timeoutExpired: timeout.expired,
+          })
+          if (settled.status !== null) status = settled.status
+          if (settled.errorMessage !== null) errorMessage = settled.errorMessage
           }
         }
       }

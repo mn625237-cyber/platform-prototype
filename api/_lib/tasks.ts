@@ -1,4 +1,5 @@
-import { getSql } from './db.js'
+import { getSql, type Sql } from './db.js'
+import { claimUnconfirmedNotice } from './task-notice.js'
 import { CANCEL_STILL_RUNNING_MESSAGE, CANCEL_UNPROVEN_MESSAGE } from './task-cancel.js'
 import { probeTaskCommand } from './sandbox-probe.js'
 import {
@@ -115,6 +116,17 @@ export async function updateTaskStatus(params: {
         RETURNING id
       `) as { id: string }[]
   return rows.length > 0
+}
+
+/** Test-and-set for the "this run could not be confirmed" notice; see task-notice. */
+export async function markRunUnconfirmed(params: {
+  taskId: string
+  errorMessage: string
+  checkpoint: unknown
+  /** Injectable for tests; defaults to the real connection. */
+  sql?: Sql
+}): Promise<boolean> {
+  return claimUnconfirmedNotice(params.sql ?? getSql(), params)
 }
 
 /** Updates only the checkpoint of an already-final row (no status change). */

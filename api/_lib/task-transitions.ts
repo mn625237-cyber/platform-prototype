@@ -44,6 +44,14 @@ export type TerminalProof =
    * identity of that exec.
    */
   | { kind: 'command_exited'; launchId: string | null; commandId: string }
+  /**
+   * The sandbox's own registry no longer holds this launch's exec: it answers
+   * "no such command" for the command id we recorded. An exec that does not
+   * exist cannot be running, and the proof is bound to the same launch id and
+   * command id, so it can only ever close the row it was created for. A
+   * transport failure or a timeout is *not* this proof.
+   */
+  | { kind: 'command_gone'; launchId: string | null; commandId: string }
 
 export type AttemptClaim = { token: string; epoch: number; launchId: string }
 
@@ -162,6 +170,21 @@ export function decideTerminalWrite(input: {
         return { ok: false, reason: 'phase-not-executed' }
       }
       return { ok: true, patch: { stopProof: 'command_exited' } }
+    }
+    case 'command_gone': {
+      // Only a failure: "the exec no longer exists" says nothing about success,
+      // and cancellation has its own attempt-bound proofs.
+      if (target !== 'failed') return { ok: false, reason: 'gone-proof-is-failure-only' }
+      if (facts.status !== 'running') return { ok: false, reason: 'needs-running' }
+      if (facts.launchId !== proof.launchId) return { ok: false, reason: 'launch-id-mismatch' }
+      if (facts.commandId === null || facts.commandId !== proof.commandId) {
+        return { ok: false, reason: 'command-id-mismatch' }
+      }
+      const legacy = proof.launchId === null && facts.launchPhase === 'none'
+      if (facts.launchPhase !== 'executed' && !legacy) {
+        return { ok: false, reason: 'phase-not-executed' }
+      }
+      return { ok: true, patch: { stopProof: 'command_gone' } }
     }
   }
 }

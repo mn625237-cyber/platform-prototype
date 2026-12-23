@@ -348,11 +348,21 @@ if (!originOk(req)) return badRequest('Invalid origin')
           // An exec may exist (or its intent was recorded): only the message is
           // written. The status is never changed here, so the row stays reserved
           // until a proof-bound transition closes it.
-          await setTaskNotice({
+          const noted = await setTaskNotice({
             taskId,
             errorMessage: redactedUnconfirmed,
             expectedStatuses: ['queued', 'running'],
           })
+          // The run died before producing a reply. Without this the transcript
+          // stays empty and the user sees nothing at all.
+          if (noted) {
+            await addMessage({
+              projectId: body.projectId,
+              taskId,
+              role: 'system',
+              text: `تعذّر إكمال المهمة: ${redactedUnconfirmed}`,
+            })
+          }
         }
       } catch {
         // Losing the status write must never hide the original failure.

@@ -32,8 +32,10 @@ test('a timeout stops and re-probes before reporting failure', () => {
   const decide = getTask.indexOf("decideStopOutcome(proof) === 'failed'")
   assert.ok(stop > 0 && probe > stop, 'stop must be followed by a fresh probe')
   assert.ok(decide > probe, 'the failure branch must run only after the proof')
-  assert.match(getTask, /status: 'running',\s*errorMessage: STOP_UNCONFIRMED_MESSAGE/)
-  assert.match(getTask, /checkpoint: \{ \.\.\.checkpoint, stopUnconfirmed: true \}/)
+  // The notice is a test-and-set, not a read-then-write: only the statement that
+  // flips the flag may speak, so concurrent polls cannot post it twice.
+  assert.match(getTask, /markRunUnconfirmed\(\{[\s\S]{0,200}?errorMessage: STOP_UNCONFIRMED_MESSAGE/)
+  assert.match(getTask, /if \(first\) \{\s*await addMessage\(/)
 })
 
 test('cancelling leaves a trace only when a proof closed the task', () => {
