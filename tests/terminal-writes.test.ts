@@ -30,6 +30,7 @@ test('the guard never finishes a row that recorded a launch', async () => {
   assert.match(text, /status = 'queued'/, 'only a queued row may be finished here')
   assert.match(text, /checkpoint->>'launchId'/, 'a recorded launch id blocks the write')
   assert.match(text, /checkpoint->>'launchPhase'/, 'a recorded phase blocks the write')
+  assert.match(text, /checkpoint->>'commandId'/, 'a recorded command id blocks the write')
   assert.match(text, /"stopProof":"never_launched"/, 'the proof is recorded with the row')
 })
 

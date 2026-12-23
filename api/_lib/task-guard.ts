@@ -177,6 +177,7 @@ export function createSqlTaskStore(sql: SqlTag): TaskStore {
           AND status = 'queued'
           AND COALESCE(checkpoint->>'launchId', '') = ''
           AND COALESCE(checkpoint->>'launchPhase', 'none') = 'none'
+          AND COALESCE(checkpoint->>'commandId', '') = ''
       `
     },
 

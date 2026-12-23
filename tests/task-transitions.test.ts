@@ -60,6 +60,19 @@ test('never_launched needs a queued row with no intent', () => {
   )
 })
 
+test('never_launched is refused once a command id is recorded', () => {
+  // Exec can start before its checkpoint lands: the command id alone proves the
+  // agent may be alive, so no never_launched write is allowed.
+  for (const target of ['failed', 'cancelled'] as const) {
+    const result = decideTerminalWrite({
+      target,
+      facts: facts({ status: 'queued', launchId: null, launchPhase: 'none', commandId: 'cmd-9' }),
+      proof: { kind: 'never_launched' },
+    })
+    assert.deepEqual(result, { ok: false, reason: 'command-id-present' }, target)
+  }
+})
+
 test('signal_verified needs the same launch, command, phase and live claim', () => {
   const proof = { kind: 'signal_verified' as const, launchId: 'launch-1', commandId: 'cmd-1' }
   assert.equal(decideTerminalWrite({ target: 'cancelled', facts: facts({ status: 'cancelling' }), proof, claim: CLAIM }).ok, true)

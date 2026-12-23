@@ -21,6 +21,7 @@ import {
   type ChangeSummary,
 } from '../../_lib/changes.js'
 import { probeTaskCommand, stopTaskCommand } from '../../_lib/sandbox-probe.js'
+import { READ_UNVERIFIED_MESSAGE, decideReadVerification, type ReadVerification } from '../../_lib/read-verify.js'
 import {
   STOP_UNCONFIRMED_MESSAGE,
   TASK_TIMEOUT_MS,
@@ -152,17 +153,27 @@ const session = await getSessionFromRequest(req)
               eventErrors: events.errors,
             })
             if (agentResult.ok) {
-              // A read task is only successful if the project tree is untouched.
-              let readViolations: string[] = []
-              if (checkpoint.mode !== 'write' && isTreeHash(checkpoint.baselineTree)) {
+              // A read task is only successful when its tree is proven unchanged.
+              // A missing baseline or a failed snapshot/diff is never a pass.
+              let readVerdict: ReadVerification | null = null
+              if (checkpoint.mode !== 'write') {
+                const directory = checkpoint.directory || '/workspaces/repo'
+                let snapshotOk = false
+                let headTree: string | null = null
                 try {
-                  const directory = checkpoint.directory || '/workspaces/repo'
                   const after = await runShellCapture(
                     sandbox,
                     buildSnapshotScript(directory, `/tmp/pb-read-${taskId}.index`),
                   )
-                  const headTree = parseSnapshotTree(after.stdout)
-                  if (headTree && headTree !== checkpoint.baselineTree) {
+                  headTree = parseSnapshotTree(after.stdout)
+                  snapshotOk = true
+                } catch {
+                  snapshotOk = false
+                }
+                let diffOk = true
+                let violations: string[] = []
+                if (isTreeHash(checkpoint.baselineTree) && headTree && headTree !== checkpoint.baselineTree) {
+                  try {
                     const diff = await runShellCapture(
                       sandbox,
                       buildTreeDiffScript({
@@ -172,11 +183,65 @@ const session = await getSessionFromRequest(req)
                         format: 'name-status',
                       }),
                     )
-                    readViolations = filterReadOnlyViolations(diff.stdout)
+                    violations = filterReadOnlyViolations(diff.stdout)
+                  } catch {
+                    diffOk = false
                   }
-                } catch {
-                  // No proof of a violation; the task is judged on its own result.
                 }
+                readVerdict = decideReadVerification({
+                  baseline: checkpoint.baselineTree,
+                  snapshotOk,
+                  headTree,
+                  diffOk,
+                  violations,
+                })
+              }
+              const readViolations = readVerdict?.kind === 'violated' ? readVerdict.files : []
+              if (readVerdict?.kind === 'unverified') {
+                const reason = READ_UNVERIFIED_MESSAGE[readVerdict.reason]
+                const exit = commandExitProofFrom(cmdStatus, checkpoint)
+                const won = exit
+                  ? (await markTerminalTask({ taskId, target: 'failed', proof: exit, errorMessage: reason })).ok
+                  : false
+                status = won ? 'failed' : 'running'
+                errorMessage = reason
+                if (won) {
+                  await addMessage({ projectId: task.project_id, taskId, role: 'user', text: reason })
+                } else {
+                  // Another writer owns the row: never rewrite the status here.
+                  await updateTaskStatus({
+                    taskId,
+                    status: 'running',
+                    errorMessage: reason,
+                    expectedStatuses: ['running'],
+                  })
+                }
+                const messages = await listMessages(task.project_id, 200)
+                return json({
+                  task: {
+                    id: task.id,
+                    projectId: task.project_id,
+                    goal: task.goal,
+                    status,
+                    mode: 'read',
+                    provider: checkpoint.provider ?? null,
+                    model: checkpoint.model ?? null,
+                    paid: checkpoint.paid === true,
+                    changes: null,
+                    error: errorMessage,
+                    stopUnconfirmed: false,
+                    createdAt: task.created_at,
+                    startedAt: task.started_at,
+                    finishedAt: task.finished_at,
+                  },
+                  messages: messages.map((m) => ({
+                    id: m.id,
+                    role: m.role,
+                    text: m.text,
+                    taskId: m.task_id,
+                    createdAt: m.created_at,
+                  })),
+                })
               }
               if (readViolations.length > 0) {
                 const files = readViolations.slice(0, 10).join('، ')

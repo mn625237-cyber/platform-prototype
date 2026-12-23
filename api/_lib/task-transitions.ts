@@ -77,6 +77,9 @@ export function decideTerminalWrite(input: {
       if (facts.status !== 'queued') return { ok: false, reason: 'never-launched-needs-queued' }
       if (facts.launchId !== null) return { ok: false, reason: 'launch-id-present' }
       if (facts.launchPhase !== 'none') return { ok: false, reason: 'phase-not-none' }
+      // An exec may have started before its checkpoint was recorded, so a
+      // recorded command id means the agent could be running: never finish here.
+      if (facts.commandId !== null) return { ok: false, reason: 'command-id-present' }
       return { ok: true, patch: { stopProof: 'never_launched' } }
     }
     case 'signal_verified': {

@@ -20,7 +20,8 @@ import {
   buildAgentRuntimeScript,
   parseAgentRuntimeOutput,
 } from '../_lib/agent-runtime.js'
-import { buildSnapshotScript, parseSnapshotTree } from '../_lib/changes.js'
+import { buildSnapshotScript, isTreeHash, parseSnapshotTree } from '../_lib/changes.js'
+import { READ_UNVERIFIED_MESSAGE } from '../_lib/read-verify.js'
 import {
   activeTaskConflictBody,
   createTask,
@@ -112,6 +113,10 @@ if (!originOk(req)) return badRequest('Invalid origin')
     const taskId = createResult.task.id
     await addMessage({ projectId: body.projectId, taskId, role: 'user', text: body.prompt })
 
+    // Set as soon as exec returns: after this point no proof can show the agent
+    // never ran, so the failure path must not finish the row as never_launched.
+    let launchedCommandId: string | null = null
+
     try {
 
       const sandbox = await getSandboxByName(project.sandbox_name)
@@ -140,16 +145,26 @@ if (!originOk(req)) return badRequest('Invalid origin')
         }
         return json({ taskId, status: 'failed', mode, error: msg }, { status: 502 })
       }
-      // Baseline must be taken before the agent runs so the summary covers this
-      // task only, not edits left uncommitted by earlier tasks.
+      // Baseline must be taken before the agent runs: write tasks need it for the
+      // change summary, and read tasks need it to prove the tree was not touched.
       let baselineTree: string | null = null
-      if (mode === 'write') {
-        try {
-          const snapshot = await runShellCapture(sandbox, buildSnapshotScript(directory, `/tmp/pb-base-${taskId}.index`))
-          baselineTree = parseSnapshotTree(snapshot.stdout)
-        } catch {
-          baselineTree = null
-        }
+      try {
+        const snapshot = await runShellCapture(sandbox, buildSnapshotScript(directory, `/tmp/pb-base-${taskId}.index`))
+        baselineTree = parseSnapshotTree(snapshot.stdout)
+      } catch {
+        baselineTree = null
+      }
+      if (mode === 'read' && !isTreeHash(baselineTree)) {
+        // Without a baseline a read task can never be verified, so it must not
+        // run at all. No command was launched yet, so this proof is valid.
+        const msg = READ_UNVERIFIED_MESSAGE['no-baseline']
+        await markTerminalTask({
+          taskId,
+          target: 'failed',
+          proof: { kind: 'never_launched' },
+          errorMessage: msg,
+        })
+        return json({ taskId, status: 'failed', mode, error: msg }, { status: 502 })
       }
       const args = buildOpencodeArgs({
         prompt: mode === 'read' ? buildReadPrompt(body.prompt) : buildWritePrompt(body.prompt),
@@ -173,6 +188,7 @@ if (!originOk(req)) return badRequest('Invalid origin')
             readOnly: mode === 'read',
             timeoutMs: AGENT_EXEC_TIMEOUT_MS,
           })
+          launchedCommandId = commandId
           return { commandId, agentPidFile }
         },
         // Checkpoint and `running` land in one update that only applies while the
@@ -217,30 +233,41 @@ if (!originOk(req)) return badRequest('Invalid origin')
       const stopUnconfirmed =
         typeof e === 'object' && e !== null && (e as { stopUnconfirmed?: boolean }).stopUnconfirmed === true
       const msg = stopUnconfirmed ? `${raw} ${STOP_UNCONFIRMED_MESSAGE}` : raw
+      const secrets = [process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY]
+      const redacted = redactSecrets(msg, secrets)
+      const redactedUnconfirmed = redactSecrets(`${msg} ${STOP_UNCONFIRMED_MESSAGE}`, secrets)
       try {
-        // A launched task may still be alive: only an unlaunched row can be
-        // finished here. Otherwise the row stays active and says so.
-        const finished = await markTerminalTask({
-          taskId,
-          target: 'failed',
-          proof: { kind: 'never_launched' },
-          errorMessage: redactSecrets(msg, [process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY]),
-        })
-        if (!finished.ok) {
+        if (launchedCommandId === null) {
+          // Nothing was executed, so `never_launched` is the correct proof.
+          const finished = await markTerminalTask({
+            taskId,
+            target: 'failed',
+            proof: { kind: 'never_launched' },
+            errorMessage: redacted,
+          })
+          if (!finished.ok) {
+            await updateTaskStatus({
+              taskId,
+              status: 'running',
+              errorMessage: redactedUnconfirmed,
+              expectedStatuses: ['running'],
+            })
+          }
+        } else {
+          // The agent was launched but its checkpoint is missing: nothing proves
+          // it stopped, so the row stays active instead of being finalized.
           await updateTaskStatus({
             taskId,
             status: 'running',
-            errorMessage: redactSecrets(`${msg} ${STOP_UNCONFIRMED_MESSAGE}`, [
-              process.env.OPENROUTER_API_KEY,
-              process.env.DEEPSEEK_API_KEY,
-            ]),
-            expectedStatuses: ['running'],
+            errorMessage: redactedUnconfirmed,
+            expectedStatuses: ['queued', 'running'],
           })
         }
       } catch {
         // Losing the status write must never hide the original failure.
       }
-      return json({ taskId, status: 'failed', mode, error: msg }, { status: 502 })
+      const finalStatus = launchedCommandId === null ? 'failed' : 'running'
+      return json({ taskId, status: finalStatus, mode, error: msg }, { status: 502 })
     }
   } catch (e) {
     return serverError(e instanceof Error ? e.message : 'Task creation failed')
