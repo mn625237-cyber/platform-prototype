@@ -6,6 +6,14 @@ import {
   Settings, Sparkles, Square, Sun, Wrench, X,
 } from 'lucide-react'
 import { applyResolvedTheme, useResolvedTheme, useThemeMode } from './theme'
+import {
+  activeTaskCopy,
+  parseActiveTask,
+  shouldApplyRestore,
+  type ActiveTask,
+  type ActiveTaskStatus,
+} from './lib/active-task'
+import { describeApiError, describeNetworkError, isRetryableStatus } from './lib/api-errors'
 import { parseChatMessages, type ChatMessage } from './lib/chat'
 import { deriveEngineState, ENGINE_STATE_COPY } from './lib/engine-state'
 import { asTaskChanges, changeHeadline, changeStatusLabel, changeTotals, type TaskChanges } from './lib/changes'
@@ -44,6 +52,10 @@ function toUIProject(p: CloudProject, idx: number): UIProject {
   return { ...p, displayName: p.name.replace(/-/g, ' '), color: PROJECT_COLORS[idx % PROJECT_COLORS.length] }
 }
 
+// Restoring a task is worth a few retries, but never an unbounded loop.
+const RESTORE_MAX_ATTEMPTS = 3
+const RESTORE_RETRY_MS = 3000
+
 function App() {
   const [themeMode, setThemeMode] = useThemeMode()
   const resolvedTheme = useResolvedTheme(themeMode)
@@ -79,11 +91,49 @@ function App() {
   const [blockedTaskId, setBlockedTaskId] = useState<string | null>(null)
   const [cancelling, setCancelling] = useState(false)
   const [messagesVersion, setMessagesVersion] = useState(0)
+  const [taskStartedAt, setTaskStartedAt] = useState<string | null>(null)
+  const [taskStopUnconfirmed, setTaskStopUnconfirmed] = useState(false)
+  const [liveNow, setLiveNow] = useState(() => Date.now())
 
   const [provisioning, setProvisioning] = useState(false)
   const [provisionError, setProvisionError] = useState('')
 
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  // The restore fetch outlives a single render, so the decision needs the id as
+  // it is right now, not the id captured when the request was issued.
+  const currentTaskIdRef = useRef<string | null>(null)
+  // Ids already observed as finished: a late restore response must not revive them.
+  const retiredTaskIdsRef = useRef<Set<string>>(new Set())
+  const [taskOwnerProjectId, setTaskOwnerProjectId] = useState<string | null>(null)
+
+  function setTrackedTaskId(id: string | null): void {
+    currentTaskIdRef.current = id
+    setCurrentTaskId(id)
+  }
+
+  function retireTaskId(id: string | null): void {
+    if (id) retiredTaskIdsRef.current.add(id)
+  }
+
+  // Mirrored in an effect so the ref never lags behind a committed state change.
+  useEffect(() => {
+    currentTaskIdRef.current = currentTaskId
+  }, [currentTaskId])
+
+  // A different project must never inherit the previous project's task state.
+  if (taskOwnerProjectId !== selectedProjectId) {
+    setTaskOwnerProjectId(selectedProjectId)
+    if (currentTaskId || taskStatus || sending) {
+      setCurrentTaskId(null)
+      setTaskStatus(null)
+      setTaskStartedAt(null)
+      setTaskStopUnconfirmed(false)
+      setSending(false)
+      setTaskNotice('')
+      setTaskChanges(null)
+      setBlockedTaskId(null)
+    }
+  }
 
   const selectedProject = selectedProjectId
     ? projects.find((p) => p.id === selectedProjectId) || null
@@ -156,7 +206,11 @@ function App() {
 
   useEffect(() => {
     let active = true
+    let attempt = 0
+    let retry: number | undefined
     async function load() {
+      // A timer that survived cleanup must not start another request.
+      if (!active) return
       if (!selectedProjectId || sessionStatus !== 'ready') {
         if (active) {
           setMessages([])
@@ -168,15 +222,49 @@ function App() {
       }
       try {
         const res = await fetch(`/api/projects/${encodeURIComponent(selectedProjectId)}/messages`)
-        if (!res.ok) return
-        const data = await res.json()
+        if (!res.ok) {
+          if (active && isRetryableStatus(res.status) && attempt < RESTORE_MAX_ATTEMPTS) {
+            attempt += 1
+            retry = window.setTimeout(() => { void load() }, RESTORE_RETRY_MS)
+          }
+          return
+        }
+        attempt = 0
+        const data = (await res.json().catch(() => null)) as {
+          messages?: unknown
+          changes?: unknown
+          activeTask?: unknown
+        } | null
         if (!active) return
-        setMessages(parseChatMessages(data.messages))
-        setTaskChanges(asTaskChanges(data.changes))
-      } catch { /* ignore */ }
+        setMessages(parseChatMessages(data?.messages))
+        setTaskChanges(asTaskChanges(data?.changes))
+        const restored = parseActiveTask(data?.activeTask, selectedProjectId)
+        // A response issued before a newer task was submitted must not win, and a
+        // finished task must never be revived by a late response.
+        if (!shouldApplyRestore(currentTaskIdRef.current, restored, retiredTaskIdsRef.current)) return
+        // Resume polling and keep the composer locked, exactly as if this task
+        // had just been submitted from this tab.
+        setTaskOwnerProjectId(restored.projectId)
+        setTrackedTaskId(restored.id)
+        setTaskStatus(restored.status)
+        setTaskStartedAt(restored.startedAt ?? restored.createdAt)
+        setTaskStopUnconfirmed(restored.stopUnconfirmed)
+        if (restored.mode) setTaskMode(restored.mode)
+        setSending(true)
+      } catch {
+        // A reload may be the only chance to learn about a running task, so a
+        // transient failure is retried before falling back to the slow refresh.
+        if (active && attempt < RESTORE_MAX_ATTEMPTS) {
+          attempt += 1
+          retry = window.setTimeout(() => { void load() }, RESTORE_RETRY_MS)
+        }
+      }
     }
     void load()
-    return () => { active = false }
+    return () => {
+      active = false
+      if (retry) window.clearTimeout(retry)
+    }
   }, [selectedProjectId, sessionStatus, messagesVersion])
 
   useEffect(() => {
@@ -188,13 +276,29 @@ function App() {
       if (!active) return
       try {
         const res = await fetch(`/api/tasks/${encodeURIComponent(currentTaskId!)}`)
+        if (res.status === 404) {
+          // The task is gone for good: drop it instead of polling forever.
+          if (active) {
+            setSending(false)
+            retireTaskId(currentTaskId)
+            setTrackedTaskId(null)
+            setTaskStatus(null)
+            setTaskStartedAt(null)
+            setTaskStopUnconfirmed(false)
+            setTaskNotice('لم تُعد هذه المهمة موجودة على الخادم. يمكنك إرسال مهمة جديدة.')
+          }
+          return
+        }
         if (!res.ok) {
+          // Transient failure (network, 5xx): keep the task id and retry.
           if (active) timeout = window.setTimeout(poll, 3000)
           return
         }
         const data = await res.json()
         if (!active) return
         setTaskStatus(data.task.status)
+        if (typeof data.task.startedAt === 'string') setTaskStartedAt(data.task.startedAt)
+        setTaskStopUnconfirmed(data.task.stopUnconfirmed === true)
         if (typeof data.task.provider === 'string') setTaskProvider(data.task.provider)
         if (typeof data.task.model === 'string') setTaskModel(data.task.model)
         if (Array.isArray(data.messages)) setMessages(parseChatMessages(data.messages))
@@ -202,8 +306,11 @@ function App() {
           setTaskChanges(asTaskChanges(data.task.changes))
           setTaskNotice(taskOutcomeNotice({ status: data.task.status, error: data.task.error ?? null }))
           setSending(false)
-          setCurrentTaskId(null)
+          retireTaskId(currentTaskId)
+          setTrackedTaskId(null)
           setTaskStatus(null)
+          setTaskStartedAt(null)
+          setTaskStopUnconfirmed(false)
           return
         }
         if (active) timeout = window.setTimeout(poll, 2000)
@@ -217,6 +324,13 @@ function App() {
       if (timeout) window.clearTimeout(timeout)
     }
   }, [currentTaskId])
+
+  // A one-second clock keeps the elapsed label honest without refetching.
+  useEffect(() => {
+    if (taskStatus !== 'queued' && taskStatus !== 'running') return
+    const id = window.setInterval(() => setLiveNow(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [taskStatus, currentTaskId])
 
   useEffect(() => {
     const el = textareaRef.current
@@ -254,23 +368,42 @@ function App() {
           paidConsent: requiresPaidConsent(provider) ? paidConsent : false,
         }),
       })
-      const data = await res.json()
-      if ((res.status === 409 || res.status === 503) && typeof data.message === 'string') {
-        setChatError(data.message)
+      const data = (await res.json().catch(() => null)) as {
+        message?: unknown
+        error?: unknown
+        activeTaskId?: unknown
+        taskId?: unknown
+        status?: unknown
+        provider?: unknown
+        model?: unknown
+      } | null
+      if ((res.status === 409 || res.status === 503) && typeof data?.message === 'string') {
+        setChatError(describeApiError({ status: res.status, error: data.message, context: 'send' }))
         if (typeof data.activeTaskId === 'string') setBlockedTaskId(data.activeTaskId)
         setSending(false)
         return
       }
-      if (!res.ok) throw new Error(data.error || 'Send failed')
+      if (!res.ok) {
+        setChatError(describeApiError({ status: res.status, error: data?.error, context: 'send' }))
+        setSending(false)
+        return
+      }
+      if (typeof data?.taskId !== 'string') {
+        setChatError(describeApiError({ status: res.status, error: data?.error, context: 'send' }))
+        setSending(false)
+        return
+      }
       setMessage('')
       setTaskNotice('')
       setBlockedTaskId(null)
+      setTaskOwnerProjectId(selectedProject.id)
+      currentTaskIdRef.current = data.taskId
       setCurrentTaskId(data.taskId)
-      setTaskStatus(data.status)
+      setTaskStatus(typeof data.status === 'string' ? data.status : 'queued')
       setTaskProvider(typeof data.provider === 'string' ? data.provider : provider)
       setTaskModel(typeof data.model === 'string' ? data.model : model)
-    } catch (e) {
-      setChatError(e instanceof Error ? e.message : 'Send failed')
+    } catch {
+      setChatError(describeNetworkError('send'))
       setSending(false)
     }
   }
@@ -282,8 +415,9 @@ function App() {
     try {
       const outcome = await requestTaskCancel(taskId)
       if (outcome.kind === 'cancelled') {
+        retireTaskId(taskId)
         if (currentTaskId === taskId) {
-          setCurrentTaskId(null)
+          setTrackedTaskId(null)
           setTaskStatus(null)
           setSending(false)
         }
@@ -312,9 +446,10 @@ function App() {
         setProjectsError('انتهت صلاحية الوصول إلى GitHub. أعد تسجيل الدخول للمتابعة.')
         return
       }
-      const data = (await res.json().catch(() => null)) as { provisioned?: boolean; error?: string } | null
+      const data = (await res.json().catch(() => null)) as { provisioned?: boolean; error?: unknown } | null
       if (!res.ok || !data?.provisioned) {
-        throw new Error(typeof data?.error === 'string' && data.error ? data.error : 'provision rejected')
+        setProvisionError(describeApiError({ status: res.status, error: data?.error, context: 'provision' }))
+        return
       }
       const pr = await fetch('/api/projects')
       if (!pr.ok) {
@@ -324,11 +459,8 @@ function App() {
       const pd = await pr.json()
       const list: UIProject[] = (pd.projects || []).map(toUIProject)
       setProjects(list)
-    } catch (e) {
-      const message = e instanceof Error && e.message && e.message !== 'provision rejected'
-        ? e.message
-        : 'تعذّر تجهيز المشروع. تحقق من الاتصال ثم أعد المحاولة.'
-      setProvisionError(message)
+    } catch {
+      setProvisionError(describeNetworkError('provision'))
     } finally {
       setProvisioning(false)
     }
@@ -345,6 +477,7 @@ function App() {
   }
 
   function pickProject(id: string) {
+    currentTaskIdRef.current = null
     setSelectedProjectId(id)
     setActiveNav('chat')
     setSidebarOpen(false)
@@ -390,6 +523,21 @@ function App() {
     activity: 'سجل النشاط',
     settings: 'الإعدادات',
   }
+
+  const activeStatus: ActiveTaskStatus | null =
+    taskStatus === 'queued' || taskStatus === 'running' ? taskStatus : null
+  const activeTask: ActiveTask | null = currentTaskId && activeStatus
+    ? {
+        id: currentTaskId,
+        projectId: selectedProjectId ?? '',
+        status: activeStatus,
+        startedAt: taskStartedAt,
+        createdAt: null,
+        mode: taskMode,
+        stopUnconfirmed: taskStopUnconfirmed,
+      }
+    : null
+  const liveCopy = activeTask ? activeTaskCopy(activeTask, liveNow) : null
 
   const isTaskRunning = sending || Boolean(currentTaskId) || taskStatus === 'running' || taskStatus === 'queued'
   const cancelTargetTaskId = currentTaskId ?? blockedTaskId
@@ -541,6 +689,17 @@ function App() {
                     </div>
                   </div>
                 )}
+              </div>
+            )}
+
+            {liveCopy && sessionStatus === 'ready' && (
+              <div className={`task-live${taskStopUnconfirmed ? ' is-warning' : ''}`} role="status" aria-live="polite">
+                <div className="task-live-head">
+                  <Activity size={16} />
+                  <strong>{liveCopy.headline}</strong>
+                  {liveCopy.elapsedText && <span className="task-live-time">{liveCopy.elapsedText}</span>}
+                </div>
+                <p className="task-live-detail">{liveCopy.detail}</p>
               </div>
             )}
 

@@ -1,3 +1,5 @@
+import { describeApiError, describeNetworkError, describeTaskError } from './api-errors.ts'
+
 export type CancelOutcome =
   | { kind: 'cancelled'; status: string }
   | { kind: 'pending'; message: string; status: string | null }
@@ -30,13 +32,16 @@ export function parseCancelResult(httpStatus: number, payload: unknown): CancelO
     return { kind: 'cancelled', status: status ?? 'cancelled' }
   }
   if (httpStatus === 409 && body.error === 'cancel_pending') {
+    const message = readMessage(payload)
     return {
       kind: 'pending',
       status,
-      message: readMessage(payload) ?? 'لم نتمكن بعد من تأكيد توقف الوكيل، والمهمة ما زالت تحتجز المشروع.',
+      message: message
+        ? describeApiError({ status: httpStatus, error: message, context: 'cancel' })
+        : 'لم نتمكن بعد من تأكيد توقف الوكيل، والمهمة ما زالت تحتجز المشروع.',
     }
   }
-  return { kind: 'error', message: readMessage(payload) ?? `تعذّر إيقاف المهمة (رمز ${httpStatus}).` }
+  return { kind: 'error', message: describeApiError({ status: httpStatus, error: readMessage(payload), context: 'cancel' }) }
 }
 
 type CancelFetch = (
@@ -49,8 +54,8 @@ export async function requestTaskCancel(taskId: string, fetchImpl: CancelFetch =
     const res = await fetchImpl(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' })
     const payload = typeof res.json === 'function' ? await res.json().catch(() => null) : null
     return parseCancelResult(res.status, payload)
-  } catch (error) {
-    return { kind: 'error', message: error instanceof Error ? error.message : 'تعذّر الاتصال بالخادم.' }
+  } catch {
+    return { kind: 'error', message: describeNetworkError('cancel') }
   }
 }
 
@@ -59,8 +64,7 @@ export type TaskOutcome = { status: string | null; error?: string | null }
 /** Terminal statuses must explain themselves; a silent failure is not a result. */
 export function taskOutcomeNotice(task: TaskOutcome): string {
   if (task.status === 'failed') {
-    const reason = typeof task.error === 'string' ? task.error.trim() : ''
-    return `فشلت المهمة: ${reason || 'لم يصل سبب واضح من بيئة التنفيذ.'}`
+    return `فشلت المهمة: ${describeTaskError(task.error)}`
   }
   if (task.status === 'cancelled') return 'أُلغيت المهمة وتوقف الوكيل.'
   return ''

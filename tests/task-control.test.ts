@@ -47,11 +47,19 @@ test('a pending stop without a message still tells the user what happened', () =
 })
 
 test('other failures become errors with a readable message', () => {
-  assert.deepEqual(parseCancelResult(401, null), { kind: 'error', message: 'تعذّر إيقاف المهمة (رمز 401).' })
+  // 401 is answered with the session message, never a bare status code.
+  assert.deepEqual(parseCancelResult(401, null), {
+    kind: 'error',
+    message: 'انتهت صلاحية الجلسة. أعد تسجيل الدخول للمتابعة.',
+  })
+  // A safe Arabic server message is kept; an English one is replaced.
   assert.deepEqual(parseCancelResult(500, { error: 'boom', message: 'خطأ داخلي' }), {
     kind: 'error',
     message: 'خطأ داخلي',
   })
+  const english = parseCancelResult(500, { error: 'boom', message: 'Internal error at node_modules/x.js' })
+  assert.equal(english.kind, 'error')
+  if (english.kind === 'error') assert.equal(english.message.includes('node_modules'), false)
 })
 
 test('requestTaskCancel posts to the task cancel route and parses the answer', async () => {
@@ -81,13 +89,16 @@ test('requestTaskCancel escapes the task id and survives a broken response', asy
   const offline = await requestTaskCancel('t', async () => {
     throw new Error('network down')
   })
-  assert.deepEqual(offline, { kind: 'error', message: 'network down' })
+  assert.deepEqual(offline, { kind: 'error', message: 'تعذّر إلغاء المهمة. أعد المحاولة بعد قليل.' })
 })
 
 test('terminal outcomes always produce an explanation', () => {
   assert.equal(taskOutcomeNotice({ status: 'completed' }), '')
   assert.match(taskOutcomeNotice({ status: 'cancelled' }), /أُلغيت المهمة/)
-  assert.match(taskOutcomeNotice({ status: 'failed', error: 'Sandbox session ended' }), /Sandbox session ended/)
+  // The raw English reason is replaced by a safe Arabic explanation.
+  const failed = taskOutcomeNotice({ status: 'failed', error: 'Sandbox session ended' })
+  assert.equal(failed.includes('Sandbox session ended'), false)
+  assert.match(failed, /انتهت بيئة التنفيذ/)
   assert.match(taskOutcomeNotice({ status: 'failed', error: null }), /لم يصل سبب واضح/)
   assert.match(taskOutcomeNotice({ status: 'failed', error: '   ' }), /لم يصل سبب واضح/)
 })

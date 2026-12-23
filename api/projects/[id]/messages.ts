@@ -26,6 +26,25 @@ const session = await getSessionFromRequest(req)
     if (owned.length === 0) return notFound('Project not found')
 
     const messages = await listMessages(projectId, 200)
+    // Reloading the page must resume an in-flight task, so the client needs the
+    // active task's id and status even though it no longer holds that task id.
+    const activeRows = (await sql`
+      SELECT id, status, started_at, created_at,
+             checkpoint->>'mode' AS mode,
+             checkpoint->>'stopUnconfirmed' AS stop_unconfirmed
+      FROM tasks
+      WHERE project_id = ${projectId} AND status IN ('queued', 'running')
+      ORDER BY created_at DESC
+      LIMIT 1
+    `) as {
+      id: string
+      status: string
+      started_at: string | null
+      created_at: string
+      mode: string | null
+      stop_unconfirmed: string | null
+    }[]
+    const active = activeRows[0]
     const latest = (await sql`
       SELECT checkpoint->'changes' AS changes
       FROM tasks
@@ -36,6 +55,17 @@ const session = await getSessionFromRequest(req)
 
     return json({
       projectId,
+      activeTask: active
+        ? {
+            id: active.id,
+            projectId,
+            status: active.status,
+            startedAt: active.started_at,
+            createdAt: active.created_at,
+            mode: active.mode === 'write' ? 'write' : active.mode === 'read' ? 'read' : null,
+            stopUnconfirmed: active.stop_unconfirmed === 'true',
+          }
+        : null,
       changes: latest[0]?.changes ?? null,
       messages: messages.map((m) => ({
         id: m.id,
