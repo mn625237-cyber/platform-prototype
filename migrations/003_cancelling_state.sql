@@ -4,14 +4,22 @@
 -- A row in `cancelling` must stay inside uniq_tasks_active_project, otherwise the
 -- project lock is released while the agent may still be running.
 --
--- Everything below runs in one transaction: PostgreSQL DDL is transactional, so
--- no session ever observes the widened status CHECK without an index that covers
--- it. If any statement fails the whole migration rolls back and the old
--- behaviour stays intact. This file never reads or writes task rows.
+-- This repository has no migration runner: nothing in the app, the dev server or
+-- the deploy config reads this directory, so the file owns its transaction
+-- explicitly. PostgreSQL DDL is transactional, which means the dropped index and
+-- its replacement are never visible separately: concurrent writers block on the
+-- table lock until COMMIT, and a failure at any statement rolls every change back.
 --
+-- Run as ONE script, and do not add a wrapper transaction:
+--      psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/003_cancelling_state.sql
+-- Do NOT pass `--single-transaction`/`-1`: the file already begins a transaction,
+-- and a nested BEGIN would make the COMMIT below close the outer one early.
+--
+BEGIN;
+
 -- 0) Pre-flight, read only. Expected: 0.
 --      SELECT count(*) FROM tasks WHERE status = 'cancelling';
---
+
 -- 1) Widen the CHECK constraint on tasks.status.
 --    The constraint is identified by column, never by "first CHECK on tasks": a
 --    table may carry other CHECK constraints, and dropping one of those would be
@@ -74,7 +82,7 @@ BEGIN
   END IF;
 END $$;
 
--- 2) Rebuild the active-task guard with the three life-cycle statuses.
+-- 3) Rebuild the active-task guard with the three life-cycle statuses.
 --    The table is small, so a transactional rebuild is cheaper and safer than
 --    CONCURRENTLY (which cannot run inside a transaction block).
 DROP INDEX IF EXISTS uniq_tasks_active_project;
@@ -82,7 +90,7 @@ CREATE UNIQUE INDEX uniq_tasks_active_project
   ON tasks (project_id)
   WHERE status IN ('queued', 'running', 'cancelling');
 
--- 3) Verify.
+-- 4) Verify (still inside the transaction).
 --    Expected index: UNIQUE ... (project_id) ... WHERE (status = ANY (ARRAY['queued','running','cancelling']))
 --    Expected check: CHECK (... status = ANY (ARRAY['queued','running','cancelling','completed','failed','cancelled']))
 SELECT pg_get_indexdef(to_regclass('public.uniq_tasks_active_project')) AS index_definition;
@@ -92,3 +100,5 @@ JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
 WHERE c.conrelid = 'public.tasks'::regclass
   AND c.contype = 'c'
   AND a.attname = 'status';
+
+COMMIT;

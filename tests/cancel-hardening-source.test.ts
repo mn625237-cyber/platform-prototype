@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
@@ -140,6 +140,47 @@ test('migration 003 widens the CHECK and keeps the lock over cancelling', () => 
   assert.equal(/CREATE INDEX CONCURRENTLY/i.test(migration), false, 'CONCURRENTLY cannot run in a transaction block')
   assert.match(migration, /RAISE EXCEPTION/, 'a missing constraint fails loudly')
   assert.match(migration, /pg_get_indexdef/)
+})
+
+test('migration 003 owns exactly one explicit transaction', () => {
+  const begin = migration.split('\n').filter((line) => line.trim() === 'BEGIN;')
+  const commit = migration.split('\n').filter((line) => line.trim() === 'COMMIT;')
+  assert.equal(begin.length, 1, 'exactly one BEGIN; at statement level')
+  assert.equal(commit.length, 1, 'exactly one COMMIT;')
+  for (const forbidden of ['ROLLBACK;', 'START TRANSACTION', 'SAVEPOINT']) {
+    assert.equal(migration.includes(forbidden), false, `${forbidden} would break the single transaction`)
+  }
+  const drop = migration.indexOf('DROP INDEX IF EXISTS uniq_tasks_active_project;')
+  const create = migration.indexOf('CREATE UNIQUE INDEX uniq_tasks_active_project')
+  const beginAt = migration.indexOf('\nBEGIN;')
+  const commitAt = migration.indexOf('\nCOMMIT;')
+  assert.ok(beginAt < drop && drop < create && create < commitAt, 'drop and create live inside the transaction')
+})
+
+test('no migration runner wraps the files in a nested transaction', () => {
+  const pkg = JSON.parse(read('../package.json')) as { scripts?: Record<string, string> }
+  const scripts = Object.entries(pkg.scripts ?? {})
+  assert.equal(
+    scripts.some(([name, command]) => /migrat/i.test(name) || /migrat/i.test(command)),
+    false,
+    'package.json must not define a runner; the file owns its transaction',
+  )
+  // Nothing in the deployed code reads the migrations directory.
+  const offenders: string[] = []
+  const walk = (dir: URL) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const child = new URL(`${entry.name}${entry.isDirectory() ? '/' : ''}`, dir)
+      if (entry.isDirectory()) walk(child)
+      else if (/\.(ts|mjs|js)$/.test(entry.name) && readFileSync(child, 'utf8').includes('migrations/')) {
+        offenders.push(child.pathname)
+      }
+    }
+  }
+  walk(new URL('../api/', import.meta.url))
+  if (readFileSync(new URL('../server.mjs', import.meta.url), 'utf8').includes('migrations/')) {
+    offenders.push('server.mjs')
+  }
+  assert.deepEqual(offenders, [], 'no runtime path may apply migrations')
 })
 
 test('migration 003 drops only the CHECK constraint on tasks.status', () => {
