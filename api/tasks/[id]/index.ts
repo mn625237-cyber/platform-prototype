@@ -10,6 +10,8 @@ import {
 } from '../../_lib/tasks.js'
 import { redactSecrets } from '../../_lib/redact.js'
 import { classifyAgentResult } from '../../_lib/agent-result.js'
+import { buildRunFailure } from '../../_lib/agent-diagnostics.js'
+import { runExitProof } from '../../_lib/run-exit.js'
 import { parseAgentEvents } from '../../_lib/opencode-events.js'
 import { getSandboxByName, getCommandStatus, runShellCapture } from '../../_lib/sandbox.js'
 import {
@@ -74,13 +76,23 @@ type Checkpoint = {
  * have exited. Nothing here may free the project lock on a guess.
  */
 function commandExitProofFrom(
-  cmdStatus: { exitCode?: number | null },
+  cmdStatus: { exitCode?: number | null; running?: boolean },
   checkpoint: Checkpoint,
 ): { kind: 'command_exited'; launchId: string | null; commandId: string } | null {
-  if (!checkpoint.commandId) return null
-  if (cmdStatus.exitCode === undefined || cmdStatus.exitCode === null) return null
-  return { kind: 'command_exited', launchId: checkpoint.launchId ?? null, commandId: checkpoint.commandId }
+  return runExitProof({
+    commandId: checkpoint.commandId ?? null,
+    launchId: checkpoint.launchId ?? null,
+    exitCode: cmdStatus.exitCode ?? null,
+    running: cmdStatus.running,
+  })
 }
+
+/** Every provider credential the client may echo, for redaction only. */
+function providerSecrets(): Array<string | undefined> {
+  return [process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY]
+}
+
+const redactDiagnostic = (text: string): string => redactSecrets(text, providerSecrets())
 
 const RUN_UNVERIFIED_MESSAGE =
   'توقّفت محاولة الوكيل دون نتيجة مقروءة، لكن تعذّر إثبات إيقاف عملية التنفيذ — المهمة تبقى محجوزة حتى يُثبت الإيقاف.'
@@ -648,7 +660,19 @@ const session = await getSessionFromRequest(req)
                 }
               }
             } else {
-              errorMessage = redactSecrets(agentResult.reason, [process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY])
+              // The run failed. Its own output is the only explanation the user
+              // has, so it is redacted, kept as diagnostics, and always answered
+              // with an assistant message instead of an empty chat.
+              const failure = buildRunFailure({
+                reason: agentResult.reason,
+                exitCode: cmdStatus.exitCode ?? null,
+                stdout: cmdStatus.stdout,
+                stderr: cmdStatus.stderr,
+                agentText: events.text,
+                eventErrors: events.errors,
+                redact: redactDiagnostic,
+              })
+              errorMessage = failure.errorMessage
               const exit = commandExitProofFrom(cmdStatus, checkpoint)
               const finished = exit
                 ? await markTerminalTask({
@@ -656,12 +680,7 @@ const session = await getSessionFromRequest(req)
                     target: 'failed',
                     proof: exit,
                     errorMessage,
-                    checkpointPatch: {
-                      stderr: redactSecrets(cmdStatus.stderr.slice(0, 1000), [
-                        process.env.OPENROUTER_API_KEY,
-                        process.env.DEEPSEEK_API_KEY,
-                      ]),
-                    },
+                    checkpointPatch: { diagnostics: failure.diagnostics },
                   })
                 : { ok: false as const, reason: 'command-not-exited' }
               // A lost CAS means a cancel or another poll owns the row: report the
@@ -672,8 +691,28 @@ const session = await getSessionFromRequest(req)
                 target: 'failed',
                 actualStatus: lost?.status,
               }).status
-              if (!finished.ok) {
+              if (finished.ok) {
+                await addMessage({
+                  projectId: task.project_id,
+                  taskId,
+                  role: 'assistant',
+                  text: failure.assistantText,
+                })
+              } else {
                 errorMessage = lost?.error_message ?? errorMessage
+                if (lost?.status === 'running') {
+                  // Still ours and still active: the reason is stored once so the
+                  // row never sits silent, and never yields to `cancelling`.
+                  const first = await markRunUnconfirmed({ taskId, errorMessage, checkpoint })
+                  if (first) {
+                    await addMessage({
+                      projectId: task.project_id,
+                      taskId,
+                      role: 'assistant',
+                      text: failure.assistantText,
+                    })
+                  }
+                }
               }
             }
           }
