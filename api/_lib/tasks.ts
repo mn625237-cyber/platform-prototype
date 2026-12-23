@@ -251,16 +251,18 @@ export async function claimStopAttempt(params: {
       status = 'cancelling',
       checkpoint = COALESCE(checkpoint, '{}'::jsonb) || jsonb_build_object(
         'stopEpoch', COALESCE(NULLIF(checkpoint->>'stopEpoch', '')::int, 0) + 1,
-        'stopAttemptToken', ${token},
-        'stopAttemptOutcome', NULL,
+        -- jsonb_build_object takes "any", so a bare parameter has no type context
+        -- and PostgreSQL rejects it with 42P18. Every placeholder is cast.
+        'stopAttemptToken', ${token}::text,
+        'stopAttemptOutcome', NULL::text,
         'stopAttempts', COALESCE(NULLIF(checkpoint->>'stopAttempts', '')::int, 0) + 1,
-        'cancelExhausted', false
+        'cancelExhausted', false::boolean
       ),
       updated_at = now()
     WHERE id = ${params.taskId}
       AND status IN ('queued', 'running', 'cancelling')
       AND COALESCE(checkpoint->>'cancelExhausted', 'false') <> 'true'
-      AND COALESCE(NULLIF(checkpoint->>'stopAttempts', '')::int, 0) < ${params.maxAttempts}
+      AND COALESCE(NULLIF(checkpoint->>'stopAttempts', '')::int, 0) < ${params.maxAttempts}::int
       AND (
         COALESCE(checkpoint->>'stopAttemptToken', '') = ''
         OR COALESCE(checkpoint->>'stopAttemptOutcome', '') = 'still_running'
@@ -305,19 +307,19 @@ export async function recordStopOutcome(params: {
   await sql`
     UPDATE tasks SET
       checkpoint = COALESCE(checkpoint, '{}'::jsonb) || jsonb_build_object(
-        'stopAttemptOutcome', ${params.outcome},
+        'stopAttemptOutcome', ${params.outcome}::text,
         'cancelExhausted',
-          ${params.outcome} <> 'proved'
-          AND COALESCE(NULLIF(checkpoint->>'stopAttempts', '')::int, 0) >= ${params.maxAttempts}
+          ${params.outcome}::text <> 'proved'
+          AND COALESCE(NULLIF(checkpoint->>'stopAttempts', '')::int, 0) >= ${params.maxAttempts}::int
       ),
       error_message = CASE
-        WHEN ${params.outcome} = 'proved' THEN error_message
-        ELSE ${params.outcome === 'still_running' ? CANCEL_STILL_RUNNING_MESSAGE : CANCEL_UNPROVEN_MESSAGE}
+        WHEN ${params.outcome}::text = 'proved' THEN error_message
+        ELSE ${params.outcome === 'still_running' ? CANCEL_STILL_RUNNING_MESSAGE : CANCEL_UNPROVEN_MESSAGE}::text
       END,
       updated_at = now()
     WHERE id = ${params.taskId}
       AND status = 'cancelling'
-      AND checkpoint->>'stopAttemptToken' = ${params.token}
+      AND checkpoint->>'stopAttemptToken' = ${params.token}::text
   `
 }
 
