@@ -42,11 +42,23 @@ test('a finished task is not restored', () => {
   assert.equal(parseActiveTask({ id: '' }, 'proj-1'), null)
 })
 
-test('only queued and running count as active', () => {
+test('queued, running and cancelling count as active; terminals do not', () => {
   assert.equal(isActiveTaskStatus('queued'), true)
   assert.equal(isActiveTaskStatus('running'), true)
-  assert.equal(isActiveTaskStatus('completed'), false)
-  assert.equal(isActiveTaskStatus(null), false)
+  assert.equal(isActiveTaskStatus('cancelling'), true)
+  for (const status of ['completed', 'failed', 'cancelled', null, undefined, 'CANCELLING']) {
+    assert.equal(isActiveTaskStatus(status), false, String(status))
+  }
+})
+
+test('a cancelling task is restored so the composer stays closed after a reload', () => {
+  const task = parseActiveTask(snapshot({ status: 'cancelling' }), 'proj-1')
+  assert.ok(task, 'a cancelling task must be restored, not dropped')
+  assert.equal(task?.status, 'cancelling')
+  const copy = activeTaskCopy(task!, at(30))
+  assert.match(copy.headline, /قيد الإثبات/)
+  assert.match(copy.detail, /مقفل/)
+  assert.ok(copy.elapsedText)
 })
 
 test('elapsed time comes from started_at and is formatted as m:ss', () => {

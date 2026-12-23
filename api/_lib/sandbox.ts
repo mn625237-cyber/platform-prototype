@@ -2,6 +2,8 @@ import crypto from 'node:crypto'
 import { Sandbox } from '@vercel/sandbox'
 import { buildAgentLauncherInstallScript, buildAgentPaths } from './agent-process-scripts.js'
 import { extractCommandId } from './command-id.js'
+import { runAgentCommand } from './agent-run.js'
+import { assertReadonlyReady } from './opencode-config.js'
 
 export type SandboxRunResult = { commandId: string; agentPidFile: string | null }
 
@@ -34,27 +36,47 @@ export async function runOpencodeCommand(
   args: string[],
   cwd?: string,
   env?: Record<string, string>,
+  opts?: { readOnly?: boolean; timeoutMs?: number },
 ): Promise<SandboxRunResult> {
   const directory = cwd ?? '.'
   const { pidFile, scriptPath } = buildAgentPaths(crypto.randomUUID())
 
-  // The launcher records its own pid and execs the agent, so the pid is the
-  // agent's; run under setsid it is also the process-group id of the task.
-  const install = await runShellCapture(
-    sandbox,
-    buildAgentLauncherInstallScript({ scriptPath, pidFile, directory }),
-  )
-  const scoped = /SCOPE=PGID/.test(install.stdout)
+  let gate: (() => Promise<void>) | null = null
+  if (opts?.readOnly) {
+    // Prove the read-only agent and its rules are the resolved ones, in the very
+    // directory and environment the agent will run in. Nothing is started when
+    // proof fails.
+    gate = () =>
+      assertReadonlyReady({
+        directory,
+        runShell: (script) => runShellCapture(sandbox, script, env),
+      })
+  }
 
-  const cmd = scoped
-    ? await sandbox.runCommand({ cmd: 'setsid', args: [scriptPath, ...args], detached: true, ...(env ? { env } : {}) })
-    : await sandbox.runCommand({ cmd: scriptPath, args, detached: true, ...(env ? { env } : {}) })
+  const { result: cmd, scope } = await runAgentCommand({
+    ...(gate ? { gate } : {}),
+    // The launcher records its own pid and execs the agent, so the pid is the
+    // agent's; run under setsid it is also the process-group id of the task.
+    installLauncher: async () =>
+      (await runShellCapture(
+        sandbox,
+        buildAgentLauncherInstallScript({ scriptPath, pidFile, directory }),
+      )).stdout,
+    exec: async (agentScope) => {
+      // timeoutMs is enforced by the sandbox at exec time and applies to detached
+      // commands, so it kills the agent even if this function never gets to run.
+      const limits = opts?.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}
+      return agentScope === 'PGID'
+        ? sandbox.runCommand({ cmd: 'setsid', args: [scriptPath, ...args], detached: true, ...(env ? { env } : {}), ...limits })
+        : sandbox.runCommand({ cmd: scriptPath, args, detached: true, ...(env ? { env } : {}), ...limits })
+    },
+  })
 
   const id = extractCommandId(cmd)
   if (!id) throw new Error('Sandbox returned no command id')
   // Without setsid the group is shared with the runner, so scoped killing and
   // verification are impossible: do not advertise a pid file we cannot trust.
-  return { commandId: id, agentPidFile: scoped ? pidFile : null }
+  return { commandId: id, agentPidFile: scope === 'PGID' ? pidFile : null }
 }
 
 export async function getCommandStatus(sandbox: Sandbox, commandId: string): Promise<SandboxCommandStatus> {
@@ -82,8 +104,16 @@ export async function stopSandbox(sandbox: Sandbox): Promise<void> {
 
 export type ShellCapture = { stdout: string; stderr: string; exitCode: number | null }
 
-export async function runShellCapture(sandbox: Sandbox, script: string): Promise<ShellCapture> {
-  const cmd = await sandbox.runCommand({ cmd: 'sh', args: ['-c', script] })
+export async function runShellCapture(
+  sandbox: Sandbox,
+  script: string,
+  env?: Record<string, string>,
+): Promise<ShellCapture> {
+  const cmd = await sandbox.runCommand({
+    cmd: 'sh',
+    args: ['-c', script],
+    ...(env ? { env } : {}),
+  })
   const c = cmd as unknown as {
     exitCode?: number | null
     stdout?: () => Promise<string>

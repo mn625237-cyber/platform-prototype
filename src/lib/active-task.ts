@@ -5,7 +5,7 @@
  * plain "the agent is working" line. No percentages or invented steps.
  */
 
-export type ActiveTaskStatus = 'queued' | 'running'
+export type ActiveTaskStatus = 'queued' | 'running' | 'cancelling'
 
 export type ActiveTask = {
   id: string
@@ -28,7 +28,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 export function isActiveTaskStatus(value: unknown): value is ActiveTaskStatus {
-  return value === 'queued' || value === 'running'
+  return value === 'queued' || value === 'running' || value === 'cancelling'
 }
 
 /**
@@ -79,6 +79,16 @@ export function activeTaskCopy(task: ActiveTask, nowMs: number): ActiveTaskCopy 
       headline: 'الوكيل يعمل — تعذّر تأكيد الإيقاف',
       detail: 'تجاوزت المهمة المهلة ولم نتمكن من إثبات توقف العملية. قد يكون الوكيل ما زال يعمل؛ ألغِ المهمة قبل إرسال غيرها.',
       elapsedText: runningFor ? `يعمل منذ ${runningFor}` : null,
+    }
+  }
+
+  if (task.status === 'cancelling') {
+    // The stop was requested but not yet proven: the project stays reserved, so
+    // the composer must stay closed and the task must keep being polled.
+    return {
+      headline: 'الإيقاف قيد الإثبات',
+      detail: 'طُلب إيقاف الوكيل ولم يُثبت توقفه بعد. يبقى المشروع مقفلًا حتى يثبت التوقف؛ لا يمكن إرسال مهمة جديدة قبل ذلك.',
+      elapsedText: runningFor ? `منذ ${runningFor}` : null,
     }
   }
 

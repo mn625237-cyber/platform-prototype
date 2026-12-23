@@ -10,7 +10,7 @@ const messagesEndpoint = readFileSync('api/projects/[id]/messages.ts', 'utf8')
 
 test('the server tells the client which task is still active for a project', () => {
   assert.match(messagesEndpoint, /checkpoint->>'mode' AS mode/)
-  assert.match(messagesEndpoint, /status IN \('queued', 'running'\)/)
+  assert.match(messagesEndpoint, /status IN \('queued', 'running', 'cancelling'\)/)
   assert.match(messagesEndpoint, /activeTask: active/)
   assert.match(messagesEndpoint, /stopUnconfirmed: active\.stop_unconfirmed === 'true'/)
   assert.match(messagesEndpoint, /projectId,/)
@@ -64,7 +64,8 @@ test('a restored task can be cancelled exactly like a fresh one', () => {
 
 test('the composer stays locked while a task of this project is active', () => {
   assert.match(app, /if \(!text \|\| sending \|\| !selectedProject \|\| !isProvisioned\) return/)
-  assert.match(app, /const isTaskRunning = sending \|\| Boolean\(currentTaskId\)/)
+  assert.match(app, /const isTaskRunning =/)
+  assert.match(app, /taskStatus === 'cancelling'/, 'an unproven stop keeps the composer locked')
 })
 
 test('the live indicator ticks once per second and shows no invented progress', () => {
@@ -77,6 +78,15 @@ test('the live indicator ticks once per second and shows no invented progress', 
     Date.now(),
   )
   assert.equal(/%/.test(`${copy.headline}${copy.detail}`), false)
+})
+
+test('a cancelling task is restored with the unproven-stop label', () => {
+  const task = parseActiveTask(
+    { id: 't2', projectId: 'p1', status: 'cancelling', startedAt: '2026-01-01T10:00:00.000Z', mode: 'read' },
+    'p1',
+  )
+  assert.ok(task)
+  assert.match(activeTaskCopy(task!, Date.now()).headline, /قيد الإثبات/)
 })
 
 test('a queued task is restored and labelled as waiting', () => {

@@ -47,6 +47,25 @@ export function parseSnapshotTree(stdout: string): string | null {
   return last && isTreeHash(last) ? last : null
 }
 
+const IGNORED_READ_PREFIXES = ['.git/', '.opencode/']
+
+/**
+ * Paths a read task must never touch. `.git/` and `.opencode/` are excluded
+ * because the agent's own state files live there and are not project edits.
+ */
+export function filterReadOnlyViolations(nameStatusText: string): string[] {
+  const violations: string[] = []
+  for (const line of nameStatusText.split('\n')) {
+    const parts = line.split('\t')
+    if (parts.length < 2) continue
+    const path = (parts[parts.length - 1] || '').trim()
+    if (!path) continue
+    if (IGNORED_READ_PREFIXES.some((prefix) => path === prefix.slice(0, -1) || path.startsWith(prefix))) continue
+    violations.push(path)
+  }
+  return violations
+}
+
 export function buildTreeDiffScript(params: {
   directory: string
   baseTree: string

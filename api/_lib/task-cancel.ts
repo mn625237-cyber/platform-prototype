@@ -1,5 +1,16 @@
 import type { LivenessState, TaskRow } from './task-guard.js'
 
+/**
+ * Stop-attempt ledger types live with the ledger itself; re-exported here because
+ * cancellation is where they are consumed.
+ */
+export type {
+  AttemptRecord,
+  StopAttemptOutcome,
+  StopAttemptState,
+  StopProofKind,
+} from './task-attempts.js'
+
 // Mirrors the tasks.status CHECK constraint; kept local so this module stays
 // free of runtime imports and can be exercised directly by the test runner.
 const FINISHED = new Set(['completed', 'failed', 'cancelled'])

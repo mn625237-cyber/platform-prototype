@@ -267,6 +267,24 @@ test('the readiness check rejects every weaker or unverifiable index', async () 
   assert.deepEqual(validateActiveTaskIndexState(HEALTHY_INDEX), { ok: true })
 })
 
+test('the lifecycle predicate that reserves cancelling is accepted during migration', () => {
+  const lifecycle = indexState({
+    predicate: "(status = ANY (ARRAY['queued'::text, 'running'::text, 'cancelling'::text]))",
+  })
+  assert.deepEqual(validateActiveTaskIndexState(lifecycle), { ok: true })
+
+  // Still fail-closed for anything else, including terminal states.
+  const withFailed = indexState({
+    predicate:
+      "(status = ANY (ARRAY['queued'::text, 'running'::text, 'cancelling'::text, 'failed'::text]))",
+  })
+  assert.equal(validateActiveTaskIndexState(withFailed).ok, false)
+  const missingCancelling = indexState({
+    predicate: "(status = ANY (ARRAY['queued'::text, 'cancelling'::text]))",
+  })
+  assert.equal(validateActiveTaskIndexState(missingCancelling).ok, false)
+})
+
 test('the canonical predicate matching accepts equivalent spellings only', () => {
   const real = "(status = ANY (ARRAY['queued'::text, 'running'::text]))"
   const anySpelling = "(status = ANY (ARRAY['queued'::text, 'running'::text]))"
@@ -329,7 +347,7 @@ test('the production store gates on a single INSERT and reads the index definiti
   assert.match(texts[0], /indisvalid/)
   assert.match(texts[0], /pg_get_expr/)
   assert.match(texts[1], /FROM tasks WHERE idempotency_key/, 'classification query, not a lock')
-  assert.match(texts[2], /status IN \('queued', 'running'\)/)
+  assert.match(texts[2], /status IN \('queued', 'running', 'cancelling'\)/)
   assert.match(texts[3], /INSERT INTO tasks/)
   assert.match(texts[3], /ON CONFLICT DO NOTHING/, 'the INSERT is the only gate')
   assert.equal(texts.slice(1, 3).some((text) => /INSERT|UPDATE/.test(text)), false, 'lookups never write')

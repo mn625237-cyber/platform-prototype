@@ -12,7 +12,11 @@ export type TaskRow = {
   finished_at: string | null
 }
 
-export type TaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+/**
+ * `cancelling` is an active state: the stop was requested but the agent is not
+ * proven stopped yet, so the project stays reserved until a proven transition.
+ */
+export type TaskStatus = 'queued' | 'running' | 'cancelling' | 'completed' | 'failed' | 'cancelled'
 
 /**
  * Proven answer about a task's command. `unknown` means the platform could not
@@ -50,8 +54,14 @@ export type ActiveTaskIndexState = {
  * PostgreSQL renders `status IN ('queued','running')` and
  * `status = ANY (ARRAY['queued','running'])` identically, so one canonical form
  * is enough. Verified against real PostgreSQL 19 output.
+ *
+ * Two predicates are accepted while the guard index is migrated: the current
+ * one, and the lifecycle one that also reserves the project while a stop is
+ * unproven. Anything else (extra conditions, terminal states) stays rejected.
  */
-const EXPECTED_PARTIAL_PREDICATE = 'status = any array[queued, running]'
+const LEGACY_PARTIAL_PREDICATE = 'status = any array[queued, running]'
+const LIFECYCLE_PARTIAL_PREDICATE = 'status = any array[queued, running, cancelling]'
+const ACCEPTED_PARTIAL_PREDICATES = [LEGACY_PARTIAL_PREDICATE, LIFECYCLE_PARTIAL_PREDICATE]
 
 export function normalizePredicate(predicate: string | null | undefined): string {
   if (typeof predicate !== 'string') return ''
@@ -84,8 +94,10 @@ export function validateActiveTaskIndexState(state: ActiveTaskIndexState | null)
   }
   if (!state.hasPredicate) {
     problems.push('not a partial index')
-  } else if (normalizePredicate(state.predicate) !== EXPECTED_PARTIAL_PREDICATE) {
-    problems.push("partial predicate must be exactly status IN ('queued','running') with no extra conditions")
+  } else if (!ACCEPTED_PARTIAL_PREDICATES.includes(normalizePredicate(state.predicate))) {
+    problems.push(
+      "partial predicate must be exactly status IN ('queued','running') or status IN ('queued','running','cancelling') with no extra conditions",
+    )
   }
 
   if (problems.length === 0) return { ok: true }
@@ -144,20 +156,27 @@ export function createSqlTaskStore(sql: SqlTag): TaskStore {
       const rows = (await sql`
         SELECT ${columns()}
         FROM tasks
-        WHERE project_id = ${projectId} AND status IN ('queued', 'running')
+        WHERE project_id = ${projectId} AND status IN ('queued', 'running', 'cancelling')
         LIMIT 1
       `) as TaskRow[]
       return rows[0] ?? null
     },
 
     async markFailed(taskId, reason) {
+      // Only rows with no recorded launch can be finished here: the probe this
+      // path relies on is not bound to a launch id, so it can never prove that a
+      // launched agent is gone.
       await sql`
         UPDATE tasks SET
           status = 'failed',
           error_message = ${reason},
+          checkpoint = COALESCE(checkpoint, '{}'::jsonb) || '{"stopProof":"never_launched"}'::jsonb,
           updated_at = now(),
           finished_at = COALESCE(finished_at, now())
-        WHERE id = ${taskId} AND status IN ('queued', 'running')
+        WHERE id = ${taskId}
+          AND status = 'queued'
+          AND COALESCE(checkpoint->>'launchId', '') = ''
+          AND COALESCE(checkpoint->>'launchPhase', 'none') = 'none'
       `
     },
 

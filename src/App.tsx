@@ -327,7 +327,7 @@ function App() {
 
   // A one-second clock keeps the elapsed label honest without refetching.
   useEffect(() => {
-    if (taskStatus !== 'queued' && taskStatus !== 'running') return
+    if (taskStatus !== 'queued' && taskStatus !== 'running' && taskStatus !== 'cancelling') return
     const id = window.setInterval(() => setLiveNow(Date.now()), 1000)
     return () => window.clearInterval(id)
   }, [taskStatus, currentTaskId])
@@ -525,7 +525,9 @@ function App() {
   }
 
   const activeStatus: ActiveTaskStatus | null =
-    taskStatus === 'queued' || taskStatus === 'running' ? taskStatus : null
+    taskStatus === 'queued' || taskStatus === 'running' || taskStatus === 'cancelling'
+      ? taskStatus
+      : null
   const activeTask: ActiveTask | null = currentTaskId && activeStatus
     ? {
         id: currentTaskId,
@@ -539,7 +541,12 @@ function App() {
     : null
   const liveCopy = activeTask ? activeTaskCopy(activeTask, liveNow) : null
 
-  const isTaskRunning = sending || Boolean(currentTaskId) || taskStatus === 'running' || taskStatus === 'queued'
+  const isTaskRunning =
+    sending ||
+    Boolean(currentTaskId) ||
+    taskStatus === 'running' ||
+    taskStatus === 'queued' ||
+    taskStatus === 'cancelling'
   const cancelTargetTaskId = currentTaskId ?? blockedTaskId
   const showCancel = Boolean(cancelTargetTaskId) && canCancelTask(taskStatus)
 

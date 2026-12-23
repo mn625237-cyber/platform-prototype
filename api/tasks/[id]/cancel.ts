@@ -1,6 +1,6 @@
 import { getSessionFromRequest } from '../../_lib/auth.js'
-import { getTaskForUser, updateTaskStatus } from '../../_lib/tasks.js'
-import { cancelPendingBody, resolveCancellation } from '../../_lib/task-cancel.js'
+import { addMessage, getTaskForUser, markTerminalTask } from '../../_lib/tasks.js'
+import { cancelPendingBody } from '../../_lib/task-cancel.js'
 import { probeTaskCommand, stopTaskCommand } from '../../_lib/sandbox-probe.js'
 import { json, badRequest, unauthorized, notFound, serverError, originOk } from '../../_lib/http.js'
 
@@ -23,20 +23,44 @@ if (!originOk(req)) return badRequest('Invalid origin')
       return json({ ok: true, status: task.status, note: 'already finalized', confirmed: true })
     }
 
-    const outcome = await resolveCancellation(
-      { status: task.status, started_at: task.started_at ?? null, checkpoint: task.checkpoint },
-      {
-        probe: () => probeTaskCommand(task.checkpoint),
-        stop: async () => {
-          const stopped = await stopTaskCommand(task.checkpoint)
-          if (stopped !== 'stopped' && stopped !== 'gone') throw new Error('stop unconfirmed')
-        },
-        markCancelled: () => updateTaskStatus({ taskId, status: 'cancelled' }),
-      },
-    )
+    // A task that was never launched is the only one this route may finalize,
+    // and only through the proof-bound transition.
+    const neverLaunched = await markTerminalTask({
+      taskId,
+      target: 'cancelled',
+      proof: { kind: 'never_launched' },
+    })
+    if (neverLaunched.ok) {
+      await addMessage({
+        projectId: task.project_id,
+        taskId,
+        role: 'system',
+        text: 'أُلغيت المهمة قبل بدء الوكيل.',
+      })
+      return json({ ok: true, status: 'cancelled', confirmed: true })
+    }
 
-    if (outcome.ok) return json({ ok: true, status: outcome.status, confirmed: true })
-    return json(cancelPendingBody(outcome), { status: 409 })
+    // A launched task needs a stop proof bound to its launch id and command id.
+    // Until that proof exists the row keeps reserving the project.
+    let liveness: 'running' | 'stopped' | 'gone' | 'unknown' = 'unknown'
+    try {
+      liveness = await probeTaskCommand(task.checkpoint)
+      if (liveness === 'running' || liveness === 'unknown') {
+        await stopTaskCommand(task.checkpoint)
+        liveness = await probeTaskCommand(task.checkpoint)
+      }
+    } catch {
+      liveness = 'unknown'
+    }
+
+    const current = await getTaskForUser(taskId, session.sub)
+    return json(
+      cancelPendingBody({
+        reason: liveness === 'running' ? 'stop_unconfirmed' : 'liveness_unknown',
+        status: current?.status ?? task.status,
+      }),
+      { status: 409 },
+    )
   } catch (e) {
     return serverError(e instanceof Error ? e.message : 'Cancel failed')
   }

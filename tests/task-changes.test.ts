@@ -30,14 +30,19 @@ test('normalizeTaskMode defaults to read and accepts only write', () => {
   assert.equal(normalizeTaskMode(' WRITE '), 'write')
 })
 
-test('read mode keeps the plan agent, write mode uses the default build agent', () => {
+test('read mode uses the readonly agent and starts fresh, write mode keeps session and --auto', () => {
   const session = 'ses_abc123def456ghi789'
-  assert.deepEqual(buildOpencodeArgs({ prompt: 'p', sessionId: session, mode: 'read' }), [
-    'run', '--session', session, '--agent', 'plan', '--format', 'json', 'p',
-  ])
+  const read = buildOpencodeArgs({ prompt: 'p', sessionId: session, mode: 'read' })
+  assert.deepEqual(read, ['run', '--agent', 'readonly', '--format', 'json', 'p'])
+  // A blanket auto-approval would also approve shell, so read mode must not have it.
+  assert.equal(read.includes('--auto'), false)
+  assert.equal(read.includes('--session'), false, 'read tasks never continue an earlier session')
+  assert.equal(read.includes('--standalone'), false, 'OpenCode 1.19.6 has no --standalone')
   const write = buildOpencodeArgs({ prompt: 'p', sessionId: session, mode: 'write' })
   assert.deepEqual(write, ['run', '--session', session, '--auto', '--format', 'json', 'p'])
-  assert.equal(write.includes('plan'), false)
+  assert.equal(write.includes('readonly'), false)
+  assert.equal(write.includes('--standalone'), false)
+  assert.equal(write.includes('--agent'), false)
   assert.deepEqual(buildOpencodeArgs({ prompt: 'p', mode: 'write' }), ['run', '--auto', '--format', 'json', 'p'])
   assert.deepEqual(buildOpencodeArgs({ prompt: 'p', mode: 'write', model: 'anthropic/claude-sonnet-4-6' }), [
     'run', '--auto', '--model', 'anthropic/claude-sonnet-4-6', '--format', 'json', 'p',
