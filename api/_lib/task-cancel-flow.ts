@@ -12,6 +12,14 @@
 
 export const MAX_STOP_ATTEMPTS = 3
 
+/**
+ * The partial unique index must keep `cancelling` inside the project lock, or a
+ * cancelling row would free the project while the agent may still be running.
+ */
+export function indexDefAllowsCancelling(def: string | null | undefined): boolean {
+  return typeof def === 'string' && def.includes('cancelling')
+}
+
 export type CancelPendingReason =
   | 'stop_unconfirmed'
   | 'liveness_unknown'

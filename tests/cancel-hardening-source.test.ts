@@ -7,6 +7,7 @@ const probe = read('../api/_lib/sandbox-probe.ts')
 const cancel = read('../api/tasks/[id]/cancel.ts')
 const poll = read('../api/tasks/[id]/index.ts')
 const tasks = read('../api/_lib/tasks.ts')
+const flow = read('../api/_lib/task-cancel-flow.ts')
 const migration = read('../migrations/003_cancelling_state.sql')
 const guard = read('../api/_lib/task-guard.ts')
 const sandbox = read('../api/_lib/sandbox.ts')
@@ -114,8 +115,12 @@ test('the stop attempt is claimed atomically and bounded', () => {
 
 test('cancelling is refused while the index would not reserve it', () => {
   assert.match(tasks, /pg_get_indexdef\(to_regclass\('public\.uniq_tasks_active_project'\)\)/)
-  assert.match(tasks, /def\.includes\('cancelling'\)/)
+  assert.match(flow, /def\.includes\('cancelling'\)/)
+  assert.match(tasks, /indexDefAllowsCancelling/)
   assert.match(tasks, /return \{ ok: false, reason: 'unsupported' \}/)
+  // A probe that failed is an outage, not a missing migration: it must not be
+  // answered with the migration wording, and no signal may be sent.
+  assert.match(tasks, /return \{ ok: false, reason: 'state_unverified' \}/)
   assert.match(cancel, /isCheckViolation/)
   assert.match(cancel, /'23514'/)
 })

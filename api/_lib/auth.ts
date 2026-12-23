@@ -56,7 +56,14 @@ export function parseCookieHeader(header: string | null | undefined): Record<str
     if (idx <= 0) continue
     const k = part.slice(0, idx).trim()
     const v = part.slice(idx + 1).trim()
-    if (k) out[k] = decodeURIComponent(v)
+    if (!k) continue
+    try {
+      out[k] = decodeURIComponent(v)
+    } catch {
+      // A malformed percent-escape must not become a 500 on every endpoint:
+      // the cookie is simply unusable and verification will reject it.
+      out[k] = v
+    }
   }
   return out
 }

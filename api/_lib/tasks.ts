@@ -2,6 +2,7 @@ import { getSql, type Sql } from './db.js'
 import { claimUnconfirmedNotice } from './task-notice.js'
 import { CANCEL_STILL_RUNNING_MESSAGE, CANCEL_UNPROVEN_MESSAGE } from './task-cancel.js'
 import { probeTaskCommand } from './sandbox-probe.js'
+import { indexDefAllowsCancelling } from './task-cancel-flow.js'
 import {
   assertNotGenericTerminalWrite,
   createSqlTerminalWriter,
@@ -191,7 +192,7 @@ export async function readLifecycleFacts(taskId: string): Promise<LifecycleFacts
 
 export type StopClaimResult =
   | { ok: true; epoch: number; token: string }
-  | { ok: false; reason: 'closed' | 'exhausted' | 'unsupported' }
+  | { ok: false; reason: 'closed' | 'exhausted' | 'unsupported' | 'state_unverified' }
 
 let indexReservesCancelling = false
 
@@ -199,21 +200,31 @@ let indexReservesCancelling = false
  * `cancelling` must stay inside the partial unique index, otherwise moving a row
  * there releases the project lock while the agent may still run. Until migration
  * 003 is applied the cancel path refuses to claim instead of opening that window.
+ *
+ * A failed probe is not the same answer as "not migrated": the first is an
+ * infrastructure fault (retryable, reported as such), the second is a known state
+ * of the database. Conflating them hides real outages behind a migration message.
  */
-async function reservingIndexReady(): Promise<boolean> {
-  if (indexReservesCancelling) return true
+async function reservingIndex(): Promise<'ready' | 'unsupported' | 'unknown'> {
+  if (indexReservesCancelling) return 'ready'
   try {
     const rows = (await getSql()`
       SELECT pg_get_indexdef(to_regclass('public.uniq_tasks_active_project')) AS def
     `) as { def: string | null }[]
-    const def = rows[0]?.def ?? ''
-    if (def.includes('cancelling')) {
-      indexReservesCancelling = true
-      return true
-    }
-    return false
-  } catch {
-    return false
+    if (!indexDefAllowsCancelling(rows[0]?.def)) return 'unsupported'
+    indexReservesCancelling = true
+    return 'ready'
+  } catch (e) {
+    console.error(
+      JSON.stringify({
+        where: 'tasks/claim-stop',
+        kind: 'index_probe_failed',
+        name: e instanceof Error ? e.name : typeof e,
+        message: e instanceof Error ? e.message.slice(0, 160) : '',
+        ts: Date.now(),
+      }),
+    )
+    return 'unknown'
   }
 }
 
@@ -230,7 +241,9 @@ export async function claimStopAttempt(params: {
   taskId: string
   maxAttempts: number
 }): Promise<StopClaimResult> {
-  if (!(await reservingIndexReady())) return { ok: false, reason: 'unsupported' }
+  const index = await reservingIndex()
+  if (index === 'unsupported') return { ok: false, reason: 'unsupported' }
+  if (index === 'unknown') return { ok: false, reason: 'state_unverified' }
   const sql = getSql()
   const token = crypto.randomUUID()
   const rows = (await sql`

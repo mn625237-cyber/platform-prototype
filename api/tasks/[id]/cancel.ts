@@ -9,7 +9,8 @@ import {
   type CancelProof,
 } from '../../_lib/task-cancel-flow.js'
 import type { TerminalProof } from '../../_lib/task-transitions.js'
-import { json, badRequest, unauthorized, notFound, serverError, originOk } from '../../_lib/http.js'
+import { buildCancelFailure, type CancelStage } from '../../_lib/cancel-failure.js'
+import { json, badRequest, unauthorized, notFound, originOk } from '../../_lib/http.js'
 
 export const config = { runtime: 'nodejs' as const }
 
@@ -53,10 +54,14 @@ export async function POST(req: Request): Promise<Response> {
   const taskId = pathMatch?.[1]
   if (!taskId) return badRequest('Missing task id')
 
+  // Tracked so an unexpected throw can name the step it died in, and so the
+  // answer can say whether a signal could already have been sent.
+  let stage: CancelStage = 'read_task'
   try {
     const task = await getTaskForUser(taskId, session.sub)
     if (!task) return notFound('Task not found')
 
+    stage = 'read_facts'
     const facts = await readLifecycleFacts(taskId)
     if (!facts) return notFound('Task not found')
 
@@ -97,6 +102,7 @@ export async function POST(req: Request): Promise<Response> {
       return json(cancelPendingBody({ reason: start.reason, status: facts.status }), { status: 409 })
     }
 
+    stage = 'claim'
     let claim: Awaited<ReturnType<typeof claimStopAttempt>>
     try {
       claim = await claimStopAttempt({ taskId, maxAttempts: MAX_STOP_ATTEMPTS })
@@ -108,6 +114,16 @@ export async function POST(req: Request): Promise<Response> {
       throw error
     }
     if (!claim.ok) {
+      if (claim.reason === 'state_unverified') {
+        // The database could not be asked whether the lock still covers
+        // `cancelling`. No signal was sent and nothing was written.
+        const failure = buildCancelFailure({
+          stage: 'claim',
+          error: new Error('database unavailable while verifying the active-task index'),
+        })
+        console.error(JSON.stringify({ ...failure.log, taskId, ts: Date.now() }))
+        return json(failure.body, { status: failure.status })
+      }
       const current = await getTaskForUser(taskId, session.sub)
       const reason: CancelPendingReason =
         claim.reason === 'unsupported'
@@ -118,6 +134,7 @@ export async function POST(req: Request): Promise<Response> {
       return json(cancelPendingBody({ reason, status: current?.status ?? facts.status }), { status: 409 })
     }
 
+    stage = 'sandbox_state'
     // A reported stopped sandbox cannot host any process: no signal is needed.
     if ((await readSandboxState(task.checkpoint)) === 'down') {
       const finished = await markTerminalTask({ taskId, target: 'cancelled', proof: { kind: 'sandbox_down' } })
@@ -131,7 +148,9 @@ export async function POST(req: Request): Promise<Response> {
       }
     }
 
+    stage = 'stop'
     const attempt = await attemptStop(task.checkpoint)
+    stage = 'command_read'
     const command = await readCommandStatus(task.checkpoint)
     const claimed = await readLifecycleFacts(taskId)
 
@@ -148,6 +167,7 @@ export async function POST(req: Request): Promise<Response> {
     })
 
     if (decision.kind === 'finalize') {
+      stage = 'finalize'
       const finished = await markTerminalTask({
         taskId,
         target: 'cancelled',
@@ -173,6 +193,7 @@ export async function POST(req: Request): Promise<Response> {
       )
     }
 
+    stage = 'record'
     await recordStopOutcome({
       taskId,
       token: claim.token,
@@ -184,6 +205,10 @@ export async function POST(req: Request): Promise<Response> {
       status: 409,
     })
   } catch (e) {
-    return serverError(e instanceof Error ? e.message : 'Cancel failed')
+    // One safe answer, one diagnostic line, and never the driver's text: the
+    // request must not claim a signal was or was not sent beyond what it knows.
+    const failure = buildCancelFailure({ stage, error: e })
+    console.error(JSON.stringify({ ...failure.log, taskId, ts: Date.now() }))
+    return json(failure.body, { status: failure.status })
   }
 }

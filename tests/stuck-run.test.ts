@@ -131,12 +131,13 @@ test('the create path tells the user when the run dies after launch', () => {
  * a row is returned only while `checkpoint->>'stopUnconfirmed'` is not 'true'.
  * Two concurrent polls therefore cannot both be told they were first.
  */
-function fakeTasksSql(initial: Record<string, unknown> = {}) {
+function fakeTasksSql(initial: Record<string, unknown> = {}, status = 'running') {
   let checkpoint = { ...initial }
   const queries: string[] = []
   const tag = (strings: TemplateStringsArray, ...values: unknown[]) => {
     const text = strings.join('?')
     queries.push(text)
+    if (status !== 'running') return Promise.resolve([])
     if (text.includes("IS DISTINCT FROM 'true'") && checkpoint.stopUnconfirmed === 'true') return Promise.resolve([])
     const patch = JSON.parse(String(values[1])) as Record<string, unknown>
     checkpoint = { ...checkpoint, ...patch }
@@ -216,4 +217,17 @@ test('a missing command id can never be an absence proof', () => {
   const transitions = readFileSync(new URL('../api/_lib/task-transitions.ts', import.meta.url), 'utf8')
   const gone = transitions.slice(transitions.indexOf("case 'command_gone'"))
   assert.match(gone.slice(0, 900), /facts\.commandId === null \|\| facts\.commandId !== proof\.commandId/)
+})
+
+test('a cancel that won the row first keeps the poll from writing a notice', async () => {
+  // The poll announces an unconfirmed run only while the row is still running;
+  // once a cancel moved it to `cancelling`, the poll must stay out of the way.
+  for (const status of ['cancelling', 'cancelled', 'completed', 'failed']) {
+    const fake = fakeTasksSql({}, status)
+    assert.equal(
+      await claimUnconfirmedNotice(fake.tag, { taskId: 't1', errorMessage: 'x', checkpoint: {} }),
+      false,
+      status,
+    )
+  }
 })
