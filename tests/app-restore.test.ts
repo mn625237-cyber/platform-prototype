@@ -51,7 +51,10 @@ test('a terminal status stops showing the task as active', () => {
 
 test('an unconfirmed stop is surfaced as a warning', () => {
   assert.match(app, /setTaskStopUnconfirmed\(data\.task\.stopUnconfirmed === true\)/)
-  assert.match(app, /taskStopUnconfirmed \? ' is-warning' : ''/)
+  assert.match(
+    app,
+    /taskStopUnconfirmed \|\| taskStatus === 'unknown' \|\| taskStateUnverified \? ' is-warning' : ''/,
+  )
 })
 
 test('a restored task can be cancelled exactly like a fresh one', () => {
@@ -63,18 +66,32 @@ test('a restored task can be cancelled exactly like a fresh one', () => {
 })
 
 test('the composer stays locked while a task of this project is active', () => {
-  assert.match(app, /if \(!text \|\| sending \|\| !selectedProject \|\| !isProvisioned\) return/)
+  // A tracked task blocks sending even before `sending` is set (e.g. after a restore).
+  assert.match(app, /if \(!text \|\| sending \|\| currentTaskId \|\| !selectedProject \|\| !isProvisioned\) return/)
   assert.match(app, /const isTaskRunning =/)
   assert.match(app, /taskStatus === 'cancelling'/, 'an unproven stop keeps the composer locked')
+  assert.match(app, /taskStatus === 'unknown'/, 'an undecided task keeps the composer locked')
 })
 
 test('the live indicator ticks once per second and shows no invented progress', () => {
   assert.match(app, /window\.setInterval\(\(\) => setLiveNow\(Date\.now\(\)\), 1000\)/)
   assert.match(app, /const liveCopy = activeTask \? activeTaskCopy\(activeTask, liveNow\) : null/)
-  assert.match(app, /<div className=\{`task-live\$\{taskStopUnconfirmed \? ' is-warning' : ''\}`\} role="status" aria-live="polite">/)
+  assert.match(
+    app,
+    /taskStopUnconfirmed \|\| taskStatus === 'unknown' \|\| taskStateUnverified \? ' is-warning' : ''/,
+  )
   assert.equal(/%/.test(app.split('task-live')[1]?.split('taskChanges')[0] ?? ''), false)
   const copy = activeTaskCopy(
-    { id: 't', projectId: 'p', status: 'running', startedAt: null, createdAt: null, mode: 'read', stopUnconfirmed: false },
+    {
+      id: 't',
+      projectId: 'p',
+      status: 'running',
+      startedAt: null,
+      createdAt: null,
+      mode: 'read',
+      stopUnconfirmed: false,
+      stateUnverified: false,
+    },
     Date.now(),
   )
   assert.equal(/%/.test(`${copy.headline}${copy.detail}`), false)

@@ -5,7 +5,11 @@
  * plain "the agent is working" line. No percentages or invented steps.
  */
 
-export type ActiveTaskStatus = 'queued' | 'running' | 'cancelling'
+/**
+ * `unknown` is a reservation, not a status: the server keeps the project busy but
+ * could not confirm the row, so nothing about the run may be claimed.
+ */
+export type ActiveTaskStatus = 'queued' | 'running' | 'cancelling' | 'unknown'
 
 export type ActiveTask = {
   id: string
@@ -15,6 +19,7 @@ export type ActiveTask = {
   createdAt: string | null
   mode: 'read' | 'write' | null
   stopUnconfirmed: boolean
+  stateUnverified: boolean
 }
 
 export type ActiveTaskCopy = {
@@ -28,7 +33,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 export function isActiveTaskStatus(value: unknown): value is ActiveTaskStatus {
-  return value === 'queued' || value === 'running' || value === 'cancelling'
+  return value === 'queued' || value === 'running' || value === 'cancelling' || value === 'unknown'
 }
 
 /**
@@ -51,6 +56,7 @@ export function parseActiveTask(payload: unknown, projectId: string): ActiveTask
     createdAt: typeof record.createdAt === 'string' ? record.createdAt : null,
     mode,
     stopUnconfirmed: record.stopUnconfirmed === true,
+    stateUnverified: record.stateUnverified === true,
   }
 }
 
@@ -79,6 +85,17 @@ export function activeTaskCopy(task: ActiveTask, nowMs: number): ActiveTaskCopy 
       headline: 'الوكيل يعمل — تعذّر تأكيد الإيقاف',
       detail: 'تجاوزت المهمة المهلة ولم نتمكن من إثبات توقف العملية. قد يكون الوكيل ما زال يعمل؛ ألغِ المهمة قبل إرسال غيرها.',
       elapsedText: runningFor ? `يعمل منذ ${runningFor}` : null,
+    }
+  }
+
+  if (task.status === 'unknown' || task.stateUnverified) {
+    // The server keeps the project reserved but could not confirm the row, so
+    // neither "running" nor "finished" may be shown while it is re-checked.
+    return {
+      headline: 'جارٍ التحقق من حالة المهمة',
+      detail:
+        'لم نتمكن من تأكيد الحالة الحالية للمهمة بعد. يبقى المشروع مقفلًا حتى تُحسم الحالة وتُعاد المحاولة تلقائيًا؛ لا يمكن إرسال مهمة جديدة قبل ذلك.',
+      elapsedText: null,
     }
   }
 

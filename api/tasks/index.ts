@@ -22,6 +22,7 @@ import {
 } from '../_lib/agent-runtime.js'
 import { buildSnapshotScript, isTreeHash, parseSnapshotTree } from '../_lib/changes.js'
 import { READ_UNVERIFIED_MESSAGE } from '../_lib/read-verify.js'
+import { isActiveStatus, settledConflictBody } from '../_lib/task-response.js'
 import {
   activeTaskConflictBody,
   createTask,
@@ -137,9 +138,17 @@ if (!originOk(req)) return badRequest('Invalid origin')
           errorMessage: msg,
         })
         if (!finished.ok) {
+          // Only a row that is still active may be reported as the project's
+          // active task; a cancel that won the race must free the client.
           const current = await getTaskForUser(taskId, session.sub)
           return json(
-            { taskId, status: current?.status ?? 'queued', mode, error: msg, confirmed: false },
+            settledConflictBody({
+              taskId,
+              status: current?.status ?? null,
+              mode,
+              error: msg,
+              activeTaskId: isActiveStatus(current?.status) ? taskId : null,
+            }),
             { status: 409 },
           )
         }
@@ -158,12 +167,27 @@ if (!originOk(req)) return badRequest('Invalid origin')
         // Without a baseline a read task can never be verified, so it must not
         // run at all. No command was launched yet, so this proof is valid.
         const msg = READ_UNVERIFIED_MESSAGE['no-baseline']
-        await markTerminalTask({
+        const finished = await markTerminalTask({
           taskId,
           target: 'failed',
           proof: { kind: 'never_launched' },
           errorMessage: msg,
         })
+        if (!finished.ok) {
+          // A concurrent cancel moved the row before this write: report the row
+          // as it is and never claim a status this request did not prove.
+          const current = await getTaskForUser(taskId, session.sub)
+          return json(
+            settledConflictBody({
+              taskId,
+              status: current?.status ?? null,
+              mode,
+              error: msg,
+              activeTaskId: isActiveStatus(current?.status) ? taskId : null,
+            }),
+            { status: 409 },
+          )
+        }
         return json({ taskId, status: 'failed', mode, error: msg }, { status: 502 })
       }
       const args = buildOpencodeArgs({

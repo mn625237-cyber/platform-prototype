@@ -43,7 +43,13 @@ test('the create route cannot turn a cancelled task into failed', () => {
   )
   const guardIndex = routes.indexOf("proof: { kind: 'never_launched' }")
   assert.ok(guardIndex > 0, 'the runtime-failure path must use the proof-bound transition')
-  assert.match(routes, /status: current\?\.status \?\? 'queued'/, 'it reports the real status instead of claiming failure')
+  assert.match(routes, /settledConflictBody\(\{/, 'it answers with the shared conflict body')
+  assert.match(routes, /status: current\?\.status \?\? null/, 'it reports the real status instead of claiming failure')
+  assert.match(
+    routes,
+    /activeTaskId: isActiveStatus\(current\?\.status\) \? taskId : null/,
+    'only a row that is still active may lock the client',
+  )
 })
 
 test('the poll route never writes failed or completed through updateTaskStatus', () => {

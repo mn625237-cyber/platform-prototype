@@ -23,6 +23,11 @@ import {
 import { probeTaskCommand, stopTaskCommand } from '../../_lib/sandbox-probe.js'
 import { READ_UNVERIFIED_MESSAGE, decideReadVerification, type ReadVerification } from '../../_lib/read-verify.js'
 import {
+  STATE_UNVERIFIED_MESSAGE,
+  settleActiveClaim,
+  settleTerminalClaim,
+} from '../../_lib/task-response.js'
+import {
   STOP_UNCONFIRMED_MESSAGE,
   TASK_TIMEOUT_MS,
   TIMEOUT_MESSAGE,
@@ -203,12 +208,14 @@ const session = await getSessionFromRequest(req)
                 const won = exit
                   ? (await markTerminalTask({ taskId, target: 'failed', proof: exit, errorMessage: reason })).ok
                   : false
-                status = won ? 'failed' : 'running'
-                errorMessage = reason
+                const lost = won ? null : await getTaskForUser(taskId, session.sub)
+                status = settleTerminalClaim({ won, target: 'failed', actualStatus: lost?.status }).status
+                // The row status wins, but the verification reason must survive.
+                errorMessage = won ? reason : (lost?.error_message ?? reason)
                 if (won) {
                   await addMessage({ projectId: task.project_id, taskId, role: 'user', text: reason })
-                } else {
-                  // Another writer owns the row: never rewrite the status here.
+                } else if (lost?.status === 'running') {
+                  // Still ours and still active: record why, never touch cancelling.
                   await updateTaskStatus({
                     taskId,
                     status: 'running',
@@ -259,8 +266,11 @@ const session = await getSessionFromRequest(req)
                     text: assistantText.slice(0, 20000),
                   })
                 }
-                status = 'failed'
-                errorMessage = reason
+                // A lost CAS means another writer owns the row (cancel or poll):
+                // report the row as it is, not the status this request wanted.
+                const lost = won ? null : await getTaskForUser(taskId, session.sub)
+                status = settleTerminalClaim({ won, target: 'failed', actualStatus: lost?.status }).status
+                errorMessage = won ? reason : (lost?.error_message ?? null)
                 const messages = await listMessages(task.project_id, 200)
                 return json({
                   task: {
@@ -288,29 +298,31 @@ const session = await getSessionFromRequest(req)
                   })),
                 })
               }
-              status = 'completed'
               const exit = commandExitProofFrom(cmdStatus, checkpoint)
               const won = exit
                 ? (await markTerminalTask({ taskId, target: 'completed', proof: exit })).ok
                 : false
               if (!won) {
-                // Another poll already finalized this task; do not repeat its side effects.
+                // Another writer already owns this row; report its real state and
+                // repeat none of the completion side effects.
+                const lost = await getTaskForUser(taskId, session.sub)
+                const lostCheckpoint = (lost?.checkpoint as Checkpoint | null) ?? null
                 const messages = await listMessages(task.project_id, 200)
                 return json({
                   task: {
                     id: task.id,
                     projectId: task.project_id,
                     goal: task.goal,
-                    status: 'completed',
+                    status: settleTerminalClaim({ won, target: 'completed', actualStatus: lost?.status }).status,
                     mode: checkpoint.mode === 'write' ? 'write' : 'read',
                     provider: checkpoint.provider ?? null,
                     model: checkpoint.model ?? null,
                     paid: checkpoint.paid === true,
-                    changes: checkpoint.changes ?? null,
-                    error: null,
+                    changes: lostCheckpoint?.changes ?? null,
+                    error: lost?.error_message ?? null,
                     createdAt: task.created_at,
                     startedAt: task.started_at,
-                    finishedAt: task.finished_at,
+                    finishedAt: lost?.finished_at ?? task.finished_at,
                   },
                   messages: messages.map((m) => ({
                     id: m.id,
@@ -321,6 +333,7 @@ const session = await getSessionFromRequest(req)
                   })),
                 })
               }
+              status = 'completed'
               const sql = getSql()
               if (events.sessionId) {
                 // Keep the real session so the next task continues the same one.
@@ -387,7 +400,17 @@ const session = await getSessionFromRequest(req)
                     },
                   })
                 : { ok: false as const, reason: 'command-not-exited' }
-              status = finished.ok ? 'failed' : 'running'
+              // A lost CAS means a cancel or another poll owns the row: report the
+              // row as it is, never a status this request did not prove.
+              const lost = finished.ok ? null : await getTaskForUser(taskId, session.sub)
+              status = settleTerminalClaim({
+                won: finished.ok,
+                target: 'failed',
+                actualStatus: lost?.status,
+              }).status
+              if (!finished.ok) {
+                errorMessage = lost?.error_message ?? errorMessage
+              }
             }
           }
         } catch (e) {
@@ -408,6 +431,26 @@ const session = await getSessionFromRequest(req)
       }
     }
 
+    // No path may answer with a status the row no longer has: a cancel that won
+    // while this request was probing must be reflected, not overwritten.
+    let stateUnverified = false
+    if (status === 'running') {
+      try {
+        const current = await getTaskForUser(taskId, session.sub)
+        const settled = settleActiveClaim({ claimed: status, actualStatus: current?.status })
+        stateUnverified = !settled.verified
+        if (settled.status !== status) {
+          status = settled.status
+          errorMessage =
+            current?.error_message ?? (settled.verified ? errorMessage : STATE_UNVERIFIED_MESSAGE)
+        }
+      } catch {
+        // A transient read failure must neither fail the poll nor invent a status:
+        // keep the last known active state and say it was not re-checked.
+        stateUnverified = true
+        errorMessage = errorMessage ?? STATE_UNVERIFIED_MESSAGE
+      }
+    }
     const messages = await listMessages(task.project_id, 200)
     return json({
       task: {
@@ -422,6 +465,7 @@ const session = await getSessionFromRequest(req)
         changes: checkpoint.changes ?? null,
         error: errorMessage,
         stopUnconfirmed: checkpoint.stopUnconfirmed === true,
+        stateUnverified: stateUnverified || status === 'unknown',
         createdAt: task.created_at,
         startedAt: task.started_at,
         finishedAt: task.finished_at,

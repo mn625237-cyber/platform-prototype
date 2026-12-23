@@ -93,6 +93,7 @@ function App() {
   const [messagesVersion, setMessagesVersion] = useState(0)
   const [taskStartedAt, setTaskStartedAt] = useState<string | null>(null)
   const [taskStopUnconfirmed, setTaskStopUnconfirmed] = useState(false)
+  const [taskStateUnverified, setTaskStateUnverified] = useState(false)
   const [liveNow, setLiveNow] = useState(() => Date.now())
 
   const [provisioning, setProvisioning] = useState(false)
@@ -128,6 +129,7 @@ function App() {
       setTaskStatus(null)
       setTaskStartedAt(null)
       setTaskStopUnconfirmed(false)
+      setTaskStateUnverified(false)
       setSending(false)
       setTaskNotice('')
       setTaskChanges(null)
@@ -249,6 +251,7 @@ function App() {
         setTaskStatus(restored.status)
         setTaskStartedAt(restored.startedAt ?? restored.createdAt)
         setTaskStopUnconfirmed(restored.stopUnconfirmed)
+        setTaskStateUnverified(restored.stateUnverified)
         if (restored.mode) setTaskMode(restored.mode)
         setSending(true)
       } catch {
@@ -285,6 +288,7 @@ function App() {
             setTaskStatus(null)
             setTaskStartedAt(null)
             setTaskStopUnconfirmed(false)
+            setTaskStateUnverified(false)
             setTaskNotice('لم تُعد هذه المهمة موجودة على الخادم. يمكنك إرسال مهمة جديدة.')
           }
           return
@@ -299,6 +303,7 @@ function App() {
         setTaskStatus(data.task.status)
         if (typeof data.task.startedAt === 'string') setTaskStartedAt(data.task.startedAt)
         setTaskStopUnconfirmed(data.task.stopUnconfirmed === true)
+        setTaskStateUnverified(data.task.stateUnverified === true)
         if (typeof data.task.provider === 'string') setTaskProvider(data.task.provider)
         if (typeof data.task.model === 'string') setTaskModel(data.task.model)
         if (Array.isArray(data.messages)) setMessages(parseChatMessages(data.messages))
@@ -311,6 +316,7 @@ function App() {
           setTaskStatus(null)
           setTaskStartedAt(null)
           setTaskStopUnconfirmed(false)
+          setTaskStateUnverified(false)
           return
         }
         if (active) timeout = window.setTimeout(poll, 2000)
@@ -341,7 +347,7 @@ function App() {
 
   async function sendMessage() {
     const text = message.trim()
-    if (!text || sending || !selectedProject || !isProvisioned) return
+    if (!text || sending || currentTaskId || !selectedProject || !isProvisioned) return
     if (requiresPaidConsent(provider) && !paidConsent) {
       setChatError('DeepSeek مزوّد مدفوع حسب الاستخدام. أكّد الموافقة على هذه المهمة قبل التشغيل.')
       return
@@ -422,7 +428,15 @@ function App() {
           setSending(false)
         }
         setBlockedTaskId(null)
-        setTaskNotice('أُلغيت المهمة وتوقف الوكيل.')
+        // A 2xx can also mean the task finished before this cancel arrived, so the
+        // notice must report the real outcome instead of claiming a stop.
+        const finalized =
+          outcome.status === 'completed' || outcome.status === 'failed' ? outcome.status : 'cancelled'
+        setTaskNotice(
+          finalized === 'cancelled'
+            ? 'أُلغيت المهمة وتوقف الوكيل.'
+            : taskOutcomeNotice({ status: finalized }) || 'انتهت المهمة قبل وصول طلب الإلغاء؛ لم يُلغَ شيء.',
+        )
         setMessagesVersion((value) => value + 1)
         return
       }
@@ -525,7 +539,7 @@ function App() {
   }
 
   const activeStatus: ActiveTaskStatus | null =
-    taskStatus === 'queued' || taskStatus === 'running' || taskStatus === 'cancelling'
+    taskStatus === 'queued' || taskStatus === 'running' || taskStatus === 'cancelling' || taskStatus === 'unknown'
       ? taskStatus
       : null
   const activeTask: ActiveTask | null = currentTaskId && activeStatus
@@ -537,6 +551,7 @@ function App() {
         createdAt: null,
         mode: taskMode,
         stopUnconfirmed: taskStopUnconfirmed,
+        stateUnverified: taskStateUnverified,
       }
     : null
   const liveCopy = activeTask ? activeTaskCopy(activeTask, liveNow) : null
@@ -546,7 +561,8 @@ function App() {
     Boolean(currentTaskId) ||
     taskStatus === 'running' ||
     taskStatus === 'queued' ||
-    taskStatus === 'cancelling'
+    taskStatus === 'cancelling' ||
+    taskStatus === 'unknown'
   const cancelTargetTaskId = currentTaskId ?? blockedTaskId
   const showCancel = Boolean(cancelTargetTaskId) && canCancelTask(taskStatus)
 
@@ -700,7 +716,11 @@ function App() {
             )}
 
             {liveCopy && sessionStatus === 'ready' && (
-              <div className={`task-live${taskStopUnconfirmed ? ' is-warning' : ''}`} role="status" aria-live="polite">
+              <div
+                className={`task-live${taskStopUnconfirmed || taskStatus === 'unknown' || taskStateUnverified ? ' is-warning' : ''}`}
+                role="status"
+                aria-live="polite"
+              >
                 <div className="task-live-head">
                   <Activity size={16} />
                   <strong>{liveCopy.headline}</strong>
