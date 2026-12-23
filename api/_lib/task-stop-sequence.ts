@@ -23,8 +23,14 @@ export type StopSequence<E> = {
   readState: () => Promise<'down' | 'up' | 'unknown'>
   evidence: () => Promise<E | null>
   decide: (evidence: E) => StopDecision
+  /** The group id claimed by the evidence, read from the same probe. */
+  groupOf: (evidence: E) => number
   killCommand: () => Promise<boolean>
-  signal: (signal: 'TERM' | 'KILL') => Promise<'sent' | 'not-sent' | 'unknown'>
+  /**
+   * The group id proven above is passed back in, so the signal can never target a
+   * different group than the one that was proven.
+   */
+  signal: (signal: 'TERM' | 'KILL', pgid: number) => Promise<'sent' | 'not-sent' | 'unknown' | 'refused'>
   probe: () => Promise<StopLiveness>
   hasPidFile: boolean
   sleep?: (ms: number) => Promise<void>
@@ -63,7 +69,7 @@ export async function runStopSequence<E>(steps: StopSequence<E>): Promise<StopRe
     }
   }
 
-  const evidence = await steps.evidence()
+  const evidence = (await steps.evidence()) as E | null
   const decision: StopDecision | null = evidence === null ? null : steps.decide(evidence)
   const ownership: StopOwnership = decision === null ? 'unknown' : decision.kind
   const proven = decision?.kind === 'owned'
@@ -71,7 +77,7 @@ export async function runStopSequence<E>(steps: StopSequence<E>): Promise<StopRe
   // Scoped to one exec id, so it needs no group proof; it is not a group signal.
   const commandKilled = await steps.killCommand()
 
-  if (!proven || !steps.hasPidFile) {
+  if (!proven || evidence === null || !steps.hasPidFile) {
     const liveness: StopLiveness = steps.hasPidFile ? await steps.probe() : 'unknown'
     return {
       liveness,
@@ -84,7 +90,22 @@ export async function runStopSequence<E>(steps: StopSequence<E>): Promise<StopRe
     }
   }
 
-  if ((await steps.signal('TERM')) !== 'sent') {
+  // Re-prove ownership immediately before the first group signal, and require the
+  // same group id: the pid file may have been rewritten since the proof.
+  const pinned = steps.groupOf(evidence)
+  const preTerm = (await steps.evidence()) as E | null
+  if (!preTerm || steps.decide(preTerm).kind !== 'owned') {
+    return { liveness: 'unknown', ownership: 'unknown', signalSent: false, commandKilled, reason: 'ownership-lost' }
+  }
+  if (steps.groupOf(preTerm) !== pinned) {
+    return { liveness: 'unknown', ownership: 'unknown', signalSent: false, commandKilled, reason: 'target-changed' }
+  }
+
+  const term = await steps.signal('TERM', pinned)
+  if (term === 'refused') {
+    return { liveness: 'unknown', ownership, signalSent: false, commandKilled, reason: 'target-changed' }
+  }
+  if (term !== 'sent') {
     return { liveness: 'unknown', ownership, signalSent: false, commandKilled, reason: 'signal-not-sent' }
   }
 
@@ -96,11 +117,19 @@ export async function runStopSequence<E>(steps: StopSequence<E>): Promise<StopRe
       return { liveness, ownership, signalSent: true, commandKilled, reason: 'probe-unreadable' }
     }
     if (attempt === escalateAfter) {
-      const recheck = await steps.evidence()
+      // The KILL is re-proven like the TERM, and against the same group id.
+      const recheck = (await steps.evidence()) as E | null
       if (!recheck || steps.decide(recheck).kind !== 'owned') {
         return { liveness: 'unknown', ownership: 'unknown', signalSent: true, commandKilled, reason: 'ownership-lost' }
       }
-      if ((await steps.signal('KILL')) !== 'sent') {
+      if (steps.groupOf(recheck) !== pinned) {
+        return { liveness: 'unknown', ownership: 'unknown', signalSent: true, commandKilled, reason: 'target-changed' }
+      }
+      const kill = await steps.signal('KILL', pinned)
+      if (kill === 'refused') {
+        return { liveness: 'unknown', ownership, signalSent: true, commandKilled, reason: 'target-changed' }
+      }
+      if (kill !== 'sent') {
         return { liveness: 'unknown', ownership, signalSent: true, commandKilled, reason: 'signal-not-sent' }
       }
     }

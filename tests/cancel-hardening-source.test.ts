@@ -11,13 +11,14 @@ const migration = read('../migrations/003_cancelling_state.sql')
 const guard = read('../api/_lib/task-guard.ts')
 const sandbox = read('../api/_lib/sandbox.ts')
 const sequence = read('../api/_lib/task-stop-sequence.ts')
+const scripts = read('../api/_lib/agent-process-scripts.ts')
 
 test('group signals are only reachable after ownership is proven', () => {
-  const evidenceIndex = sequence.indexOf('const evidence = await steps.evidence()')
+  const evidenceIndex = sequence.indexOf('const evidence = (await steps.evidence()) as E | null')
   const decisionIndex = sequence.indexOf('const decision: StopDecision | null')
-  const gateIndex = sequence.indexOf('if (!proven || !steps.hasPidFile)')
-  const termIndex = sequence.indexOf("steps.signal('TERM')")
-  const killIndex = sequence.indexOf("steps.signal('KILL')")
+  const gateIndex = sequence.indexOf('if (!proven || evidence === null || !steps.hasPidFile)')
+  const termIndex = sequence.indexOf("steps.signal('TERM'")
+  const killIndex = sequence.indexOf("steps.signal('KILL'")
   assert.ok(evidenceIndex > 0 && decisionIndex > evidenceIndex, 'evidence is collected first')
   assert.ok(gateIndex > decisionIndex, 'the decision gates the signals')
   assert.ok(termIndex > gateIndex, 'TERM is after the gate')
@@ -41,8 +42,33 @@ test('the command-scoped kill is separate from the group signal', () => {
   assert.ok(killScoped > 0, 'the scoped kill is its own helper')
   assert.match(probe, /sandbox\.getCommand\(commandId\)/, 'it targets one exec id')
   const sequenceKill = sequence.indexOf('const commandKilled = await steps.killCommand()')
-  const termIndex = sequence.indexOf("steps.signal('TERM')")
+  const termIndex = sequence.indexOf("steps.signal('TERM'")
   assert.ok(sequenceKill > 0 && sequenceKill < termIndex, 'the scoped kill happens before any group signal')
+})
+
+test('the group signal is pinned to the proven pgid and re-verified first', () => {
+  // The command carries the pgid proven above, never a fresh pid-file read.
+  assert.match(sequence, /steps\.signal\('TERM', pinned\)/)
+  assert.match(sequence, /steps\.signal\('KILL', pinned\)/)
+  // Ownership is proven again immediately before TERM, and the group id must match.
+  const preTerm = sequence.indexOf('const preTerm = (await steps.evidence()) as E | null')
+  const term = sequence.indexOf("steps.signal('TERM'")
+  assert.ok(preTerm > 0 && preTerm < term, 'a fresh proof precedes the TERM')
+  assert.match(sequence, /if \(steps\.groupOf\(preTerm\) !== pinned\)/)
+  // The shell script refuses a pid file that no longer names the pinned group.
+  assert.match(scripts, /expected=\$\{pinned\}/)
+  assert.match(scripts, /if \[ "\$pgid" != "\$expected" \]; then/)
+  assert.match(scripts, /echo "RESULT=refused"/)
+  assert.match(probe, /buildAgentSignalScript\(pidFile, signal, expectedPgid\)/)
+})
+
+test('a partial member picture is never used for ownership', () => {
+  // Any member whose /proc line cannot be parsed invalidates the probe.
+  assert.match(scripts, /if \(!stat\) return probe/)
+  assert.match(scripts, /if \(built\.some\(\(member\) => !member\.markerReadable\)\) return probe/)
+  assert.match(scripts, /probe\.members = built/)
+  // comm is stripped at the last ")" only.
+  assert.match(scripts, /const close = raw\.lastIndexOf\('\) '\)/)
 })
 
 test('a cancelled row may only be written through a proof', () => {
@@ -100,7 +126,11 @@ test('the sandbox carries the launch marker into the agent environment', () => {
 })
 
 test('migration 003 widens the CHECK and keeps the lock over cancelling', () => {
-  assert.match(migration, /CHECK \(status IN \('queued', 'running', 'cancelling', 'completed', 'failed', 'cancelled'\)\)/)
+  // The CHECK is re-created through format(), so quotes are doubled in the source.
+  assert.match(migration, /ALTER TABLE tasks ADD CONSTRAINT %I CHECK \(status IN /)
+  for (const value of ['queued', 'running', 'cancelling', 'completed', 'failed', 'cancelled']) {
+    assert.match(migration, new RegExp(`''${value}''`), `the CHECK must list ${value}`)
+  }
   assert.match(
     migration,
     /CREATE UNIQUE INDEX uniq_tasks_active_project\s+ON tasks \(project_id\)\s+WHERE status IN \('queued', 'running', 'cancelling'\)/,
@@ -110,6 +140,25 @@ test('migration 003 widens the CHECK and keeps the lock over cancelling', () => 
   assert.equal(/CREATE INDEX CONCURRENTLY/i.test(migration), false, 'CONCURRENTLY cannot run in a transaction block')
   assert.match(migration, /RAISE EXCEPTION/, 'a missing constraint fails loudly')
   assert.match(migration, /pg_get_indexdef/)
+})
+
+test('migration 003 drops only the CHECK constraint on tasks.status', () => {
+  // Identified by column attnum, never as "the first CHECK on tasks".
+  assert.match(migration, /attname = 'status' AND NOT attisdropped/)
+  assert.match(migration, /c\.conkey = ARRAY\[status_attnum\]/)
+  assert.match(migration, /c\.contype = 'c'/)
+  assert.equal(/LIMIT 1/.test(migration), false, 'no arbitrary first-match pick')
+  // Missing or ambiguous constraints abort the migration with a clear message.
+  assert.match(migration, /no CHECK constraint on tasks\(status\) found; refusing to migrate/)
+  assert.match(migration, /ambiguous CHECK constraints on tasks\(status\)/)
+  assert.match(migration, /unexpected definition/)
+  // The new constraint reuses the original name, and only that one is dropped.
+  assert.match(migration, /EXECUTE format\('ALTER TABLE tasks DROP CONSTRAINT %I', chosen_name\)/)
+  assert.equal(
+    (migration.match(/DROP CONSTRAINT/g) ?? []).length,
+    1,
+    'exactly one DROP CONSTRAINT, the identified one',
+  )
 })
 
 test('the create-path failure cannot fail a row that is being cancelled', () => {

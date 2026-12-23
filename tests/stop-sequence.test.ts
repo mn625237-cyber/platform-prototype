@@ -8,11 +8,13 @@ function harness(overrides: Partial<StopSequence<Evidence>> & {
   decision?: 'owned' | 'foreign' | 'unknown'
   liveness?: ('running' | 'stopped' | 'unknown')[]
 } = {}) {
-  const signals: ('TERM' | 'KILL')[] = []
+  const signals: { signal: 'TERM' | 'KILL'; pgid: number }[] = []
   const order: string[] = []
   let probeCall = 0
   const livenesses = overrides.liveness ?? ['stopped']
   let decision = overrides.decision ?? 'owned'
+  /** What the pid file says right now; a test may change it mid-sequence. */
+  const file = { pgid: 4242 }
   const steps: StopSequence<Evidence> = {
     hasPidFile: true,
     readState: async () => {
@@ -20,20 +22,26 @@ function harness(overrides: Partial<StopSequence<Evidence>> & {
       return 'up'
     },
     evidence: async () => {
-      order.push('evidence')
-      return { pgid: 4242, launchId: 'launch-1' }
+      order.push(`evidence:${file.pgid}`)
+      return { pgid: file.pgid, launchId: 'launch-1' }
     },
     decide: () => {
       order.push(`decide:${decision}`)
       return { kind: decision }
     },
+    groupOf: (evidence) => evidence.pgid,
     killCommand: async () => {
       order.push('kill-command')
       return true
     },
-    signal: async (signal) => {
-      order.push(`signal:${signal}`)
-      signals.push(signal)
+    signal: async (signal, pgid) => {
+      order.push(`signal:${signal}:${pgid}`)
+      // Mirrors the script: refuse when the pid file no longer names the pinned group.
+      if (pgid !== file.pgid) {
+        order.push('refused')
+        return 'refused'
+      }
+      signals.push({ signal, pgid })
       return 'sent'
     },
     probe: async () => {
@@ -51,6 +59,7 @@ function harness(overrides: Partial<StopSequence<Evidence>> & {
     steps,
     signals,
     order,
+    file,
     setDecision: (value: 'owned' | 'foreign' | 'unknown') => {
       decision = value
     },
@@ -81,14 +90,37 @@ test('an unknown ownership receives no signal at all', async () => {
 test('evidence is read before anything that can change the group', async () => {
   const h = harness({ liveness: ['stopped'] })
   await runStopSequence(h.steps)
-  assert.deepEqual(h.order.slice(0, 4), ['state', 'evidence', 'decide:owned', 'kill-command'])
-  assert.ok(h.order.indexOf('signal:TERM') > h.order.indexOf('kill-command'))
+  assert.deepEqual(h.order.slice(0, 4), ['state', 'evidence:4242', 'decide:owned', 'kill-command'])
+  const term = h.order.findIndex((step) => step.startsWith('signal:TERM'))
+  assert.ok(h.order.indexOf('kill-command') < term, 'the scoped kill precedes the group signal')
+  assert.equal(
+    h.order.filter((step) => step.startsWith('decide:')).length,
+    2,
+    'ownership is proven again right before TERM',
+  )
+})
+
+test('a pid file rewritten between proof and signal never signals the new group', async () => {
+  const h = harness({ liveness: ['stopped'] })
+  // After the proof, the agent repoints its pid file at another group.
+  let reads = 0
+  const originalEvidence = h.steps.evidence
+  h.steps.evidence = async () => {
+    reads += 1
+    if (reads > 1) h.file.pgid = 5252
+    return await originalEvidence()
+  }
+  const result = await runStopSequence(h.steps)
+  assert.deepEqual(h.signals, [], 'no signal may reach the rewritten group')
+  assert.equal(result.signalSent, false)
+  assert.equal(result.reason, 'target-changed')
+  assert.equal(result.liveness, 'unknown')
 })
 
 test('an owned group gets one TERM and no KILL when it stops', async () => {
   const h = harness({ liveness: ['running', 'stopped'] })
   const result = await runStopSequence(h.steps)
-  assert.deepEqual(h.signals, ['TERM'])
+  assert.deepEqual(h.signals.map((s) => s.signal), ['TERM'])
   assert.equal(result.liveness, 'stopped')
   assert.equal(result.signalSent, true)
 })
@@ -96,12 +128,12 @@ test('an owned group gets one TERM and no KILL when it stops', async () => {
 test('a stubborn group is escalated to KILL exactly once', async () => {
   const h = harness({ liveness: ['running', 'running', 'running', 'running', 'stopped'] })
   const result = await runStopSequence(h.steps)
-  assert.deepEqual(h.signals, ['TERM', 'KILL'])
+  assert.deepEqual(h.signals.map((s) => s.signal), ['TERM', 'KILL'])
   assert.equal(result.liveness, 'stopped')
 })
 
-test('KILL is withheld when ownership is lost during escalation', async () => {
-  const h = harness({ liveness: ['running', 'running', 'running', 'running'] })
+test('ownership lost right after the proof means no TERM at all', async () => {
+  const h = harness({ liveness: ['running', 'running'] })
   const originalEvidence = h.steps.evidence
   let calls = 0
   h.steps.evidence = async () => {
@@ -111,9 +143,49 @@ test('KILL is withheld when ownership is lost during escalation', async () => {
   }
   h.steps.decide = (evidence) => ({ kind: evidence.launchId === 'launch-1' ? 'owned' : 'foreign' })
   const result = await runStopSequence(h.steps)
-  assert.deepEqual(h.signals, ['TERM'], 'the KILL must not fire once the group is no longer ours')
+  assert.deepEqual(h.signals, [], 'the re-check before TERM must stop the sequence')
   assert.equal(result.reason, 'ownership-lost')
   assert.equal(result.liveness, 'unknown')
+})
+
+test('KILL is withheld when ownership is lost during escalation', async () => {
+  const h = harness({ liveness: ['running', 'running', 'running', 'running'] })
+  const originalEvidence = h.steps.evidence
+  let calls = 0
+  h.steps.evidence = async () => {
+    calls += 1
+    // 1: proof, 2: pre-TERM re-check, 3: escalation re-check
+    if (calls <= 2) return await originalEvidence()
+    return { pgid: 4242, launchId: 'someone-else' }
+  }
+  h.steps.decide = (evidence) => ({ kind: evidence.launchId === 'launch-1' ? 'owned' : 'foreign' })
+  const result = await runStopSequence(h.steps)
+  assert.deepEqual(
+    h.signals.map((signal) => signal.signal),
+    ['TERM'],
+    'the KILL must not fire once the group is no longer ours',
+  )
+  assert.equal(result.reason, 'ownership-lost')
+  assert.equal(result.liveness, 'unknown')
+})
+
+test('a pid file rewritten during escalation blocks the KILL', async () => {
+  const h = harness({ liveness: ['running', 'running', 'running', 'running'] })
+  const originalEvidence = h.steps.evidence
+  let calls = 0
+  h.steps.evidence = async () => {
+    calls += 1
+    if (calls === 3) h.file.pgid = 5252
+    return await originalEvidence()
+  }
+  const result = await runStopSequence(h.steps)
+  assert.deepEqual(h.signals.map((signal) => signal.signal), ['TERM'])
+  assert.equal(result.reason, 'target-changed')
+  assert.equal(
+    h.signals.every((signal) => signal.pgid === 4242),
+    true,
+    'only the proven group may ever be signalled',
+  )
 })
 
 test('a stopped sandbox finalizes without any signal or probe', async () => {
@@ -148,7 +220,7 @@ test('a launch without a pid file is never signalled', async () => {
 test('an unreadable probe stops the wait loop instead of guessing', async () => {
   const h = harness({ liveness: ['unknown'] })
   const result = await runStopSequence(h.steps)
-  assert.deepEqual(h.signals, ['TERM'])
+  assert.deepEqual(h.signals.map((s) => s.signal), ['TERM'])
   assert.equal(result.liveness, 'unknown')
   assert.equal(result.reason, 'probe-unreadable')
 })

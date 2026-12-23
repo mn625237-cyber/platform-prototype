@@ -1,47 +1,94 @@
 -- Adds the `cancelling` state to the task lifecycle.
 --
 -- ORDER MATTERS: apply this BEFORE deploying code that writes `cancelling`.
--- A row in `cancelling` must stay inside uniq_tasks_active_project, otherwise
--- the project lock is released while the agent may still be running.
+-- A row in `cancelling` must stay inside uniq_tasks_active_project, otherwise the
+-- project lock is released while the agent may still be running.
 --
--- Everything below is one transaction: PostgreSQL DDL is transactional, so no
--- session ever observes the status CHECK without an index that covers it. If any
--- statement fails the whole migration rolls back and the old behaviour stays
--- intact. This file never reads or writes task rows.
+-- Everything below runs in one transaction: PostgreSQL DDL is transactional, so
+-- no session ever observes the widened status CHECK without an index that covers
+-- it. If any statement fails the whole migration rolls back and the old
+-- behaviour stays intact. This file never reads or writes task rows.
 --
 -- 0) Pre-flight, read only. Expected: 0.
 --      SELECT count(*) FROM tasks WHERE status = 'cancelling';
 --
--- 1) Widen the status CHECK (the constraint name is the PostgreSQL default).
+-- 1) Widen the CHECK constraint on tasks.status.
+--    The constraint is identified by column, never by "first CHECK on tasks": a
+--    table may carry other CHECK constraints, and dropping one of those would be
+--    silent data loss. If the constraint is missing, ambiguous, or does not
+--    constrain exactly the known status set, this migration refuses to run.
 DO $$
 DECLARE
-  constraint_name text;
+  status_attnum smallint;
+  matched_names text[];
+  matched_defs text[];
+  chosen_name text;
+  chosen_def text;
+  literals text[];
+  expected_old text[] := ARRAY['cancelled', 'completed', 'failed', 'queued', 'running'];
+  expected_new text[] := ARRAY['cancelled', 'cancelling', 'completed', 'failed', 'queued', 'running'];
 BEGIN
-  SELECT c.conname INTO constraint_name
-  FROM pg_constraint c
-  JOIN pg_class t ON t.oid = c.conrelid
-  WHERE t.relname = 'tasks' AND c.contype = 'c'
-  LIMIT 1;
+  SELECT attnum INTO status_attnum
+  FROM pg_attribute
+  WHERE attrelid = 'public.tasks'::regclass AND attname = 'status' AND NOT attisdropped;
 
-  IF constraint_name IS NULL THEN
-    RAISE EXCEPTION 'tasks has no status CHECK constraint to widen';
+  IF status_attnum IS NULL THEN
+    RAISE EXCEPTION 'tasks.status column not found; refusing to migrate';
   END IF;
 
-  EXECUTE format('ALTER TABLE tasks DROP CONSTRAINT %I', constraint_name);
-  ALTER TABLE tasks ADD CONSTRAINT tasks_status_check
-    CHECK (status IN ('queued', 'running', 'cancelling', 'completed', 'failed', 'cancelled'));
+  SELECT array_agg(c.conname ORDER BY c.conname),
+         array_agg(pg_get_constraintdef(c.oid) ORDER BY c.conname)
+    INTO matched_names, matched_defs
+  FROM pg_constraint c
+  WHERE c.conrelid = 'public.tasks'::regclass
+    AND c.contype = 'c'
+    AND c.conkey = ARRAY[status_attnum];
+
+  IF matched_names IS NULL OR array_length(matched_names, 1) = 0 THEN
+    RAISE EXCEPTION 'no CHECK constraint on tasks(status) found; refusing to migrate';
+  END IF;
+
+  IF array_length(matched_names, 1) > 1 THEN
+    RAISE EXCEPTION 'ambiguous CHECK constraints on tasks(status): %; refusing to migrate',
+      array_to_string(matched_names, ', ');
+  END IF;
+
+  chosen_name := matched_names[1];
+  chosen_def := matched_defs[1];
+
+  SELECT array_agg(m[1] ORDER BY m[1]) INTO literals
+  FROM regexp_matches(chosen_def, '''([a-z_]+)''', 'g') AS m;
+
+  IF literals = expected_new THEN
+    RAISE NOTICE 'tasks(status) CHECK already allows cancelling (%); leaving it untouched', chosen_name;
+  ELSIF literals = expected_old THEN
+    EXECUTE format('ALTER TABLE tasks DROP CONSTRAINT %I', chosen_name);
+    EXECUTE format(
+      'ALTER TABLE tasks ADD CONSTRAINT %I CHECK (status IN '
+      '(''queued'', ''running'', ''cancelling'', ''completed'', ''failed'', ''cancelled''))',
+      chosen_name
+    );
+  ELSE
+    RAISE EXCEPTION 'CHECK constraint % on tasks(status) has an unexpected definition: %; refusing to migrate',
+      chosen_name, chosen_def;
+  END IF;
 END $$;
 
 -- 2) Rebuild the active-task guard with the three life-cycle statuses.
---    Table is small, so a transactional rebuild is cheaper and safer than
+--    The table is small, so a transactional rebuild is cheaper and safer than
 --    CONCURRENTLY (which cannot run inside a transaction block).
 DROP INDEX IF EXISTS uniq_tasks_active_project;
 CREATE UNIQUE INDEX uniq_tasks_active_project
   ON tasks (project_id)
   WHERE status IN ('queued', 'running', 'cancelling');
 
--- 3) Verify. Expected: UNIQUE ... (project_id) ... WHERE (status = ANY (ARRAY['queued','running','cancelling']))
+-- 3) Verify.
+--    Expected index: UNIQUE ... (project_id) ... WHERE (status = ANY (ARRAY['queued','running','cancelling']))
+--    Expected check: CHECK (... status = ANY (ARRAY['queued','running','cancelling','completed','failed','cancelled']))
 SELECT pg_get_indexdef(to_regclass('public.uniq_tasks_active_project')) AS index_definition;
-SELECT pg_get_constraintdef(oid) AS status_constraint
-FROM pg_constraint
-WHERE conrelid = 'tasks'::regclass AND contype = 'c';
+SELECT c.conname, pg_get_constraintdef(c.oid) AS status_constraint
+FROM pg_constraint c
+JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+WHERE c.conrelid = 'public.tasks'::regclass
+  AND c.contype = 'c'
+  AND a.attname = 'status';

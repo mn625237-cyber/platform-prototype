@@ -85,9 +85,10 @@ async function sendSignal(
   sandbox: SandboxHandle,
   pidFile: string,
   signal: 'TERM' | 'KILL',
-): Promise<'sent' | 'not-sent' | 'unknown'> {
+  expectedPgid: number,
+): Promise<'sent' | 'not-sent' | 'unknown' | 'refused'> {
   try {
-    const out = await runShellCapture(sandbox, buildAgentSignalScript(pidFile, signal))
+    const out = await runShellCapture(sandbox, buildAgentSignalScript(pidFile, signal, expectedPgid))
     if (out.exitCode !== 0) return 'unknown'
     return parseSignalOutput(out.stdout).result
   } catch {
@@ -204,9 +205,12 @@ export async function attemptStop(checkpoint: unknown): Promise<StopAttempt> {
     },
     evidence: async () => await collectEvidence(sandbox, ref),
     decide: (evidence) => decideGroupOwnership(evidence),
+    // The proven pgid travels with the evidence; the signal script re-reads the
+    // pid file only to confirm it still names this exact group.
+    groupOf: (evidence) => evidence.pgid,
     killCommand: async () => (ref.commandId ? await killCommandScoped(sandbox, ref.commandId) : false),
-    signal: async (signal) =>
-      ref.agentPidFile ? await sendSignal(sandbox, ref.agentPidFile, signal) : 'not-sent',
+    signal: async (signal, pgid) =>
+      ref.agentPidFile ? await sendSignal(sandbox, ref.agentPidFile, signal, pgid) : 'not-sent',
     probe: async () => await probeWithSandbox(sandbox, ref),
   })
 
