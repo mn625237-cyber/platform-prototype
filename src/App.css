@@ -875,6 +875,25 @@ textarea { font: inherit; }
   font-size: 13px;
 }
 
+.task-notice.is-attention {
+  border-color: var(--danger);
+  color: var(--text);
+}
+
+.task-notice-action {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.task-notice-action:hover { border-color: var(--danger); }
+
+
 .provider-row {
   display: flex;
   gap: 0.5rem;

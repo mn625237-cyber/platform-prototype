@@ -42,11 +42,24 @@ test('a finished task is not restored', () => {
   assert.equal(parseActiveTask({ id: '' }, 'proj-1'), null)
 })
 
-test('only queued and running count as active', () => {
+test('queued, running, cancelling and unknown count as active; terminals do not', () => {
   assert.equal(isActiveTaskStatus('queued'), true)
   assert.equal(isActiveTaskStatus('running'), true)
-  assert.equal(isActiveTaskStatus('completed'), false)
-  assert.equal(isActiveTaskStatus(null), false)
+  assert.equal(isActiveTaskStatus('cancelling'), true)
+  assert.equal(isActiveTaskStatus('unknown'), true, 'an undecided task still reserves the project')
+  for (const status of ['completed', 'failed', 'cancelled', null, undefined, 'CANCELLING']) {
+    assert.equal(isActiveTaskStatus(status), false, String(status))
+  }
+})
+
+test('a cancelling task is restored so the composer stays closed after a reload', () => {
+  const task = parseActiveTask(snapshot({ status: 'cancelling' }), 'proj-1')
+  assert.ok(task, 'a cancelling task must be restored, not dropped')
+  assert.equal(task?.status, 'cancelling')
+  const copy = activeTaskCopy(task!, at(30))
+  assert.match(copy.headline, /قيد الإثبات/)
+  assert.match(copy.detail, /مقفل/)
+  assert.ok(copy.elapsedText)
 })
 
 test('elapsed time comes from started_at and is formatted as m:ss', () => {
@@ -117,4 +130,53 @@ test('retired ids are refused even when the id matches the tracked task', () => 
   assert.equal(shouldApplyRestore('task-1', restored, new Set()), true)
   assert.equal(shouldApplyRestore(null, restored, new Set()), true)
   assert.equal(shouldApplyRestore(null, restored), true, 'the retired set is optional')
+})
+
+test('an undecided (unknown) task is still restored so the composer stays closed', () => {
+  const task = parseActiveTask(snapshot({ status: 'unknown' }), 'proj-1')
+  assert.ok(task, 'unknown must not be dropped as if the task had finished')
+  assert.equal(task?.status, 'unknown')
+  const copy = activeTaskCopy(task!, at(30))
+  assert.match(copy.headline, /التحقق/)
+  assert.match(copy.detail, /مقفل/)
+  // Nothing about the run may be claimed while the state is undecided.
+  assert.doesNotMatch(copy.headline, /يعمل/)
+  assert.doesNotMatch(copy.detail, /يعمل الآن|اكتملت|انتهت/)
+  assert.equal(copy.elapsedText, null, 'no elapsed claim without a confirmed start')
+})
+
+test('an unknown task from another project is still rejected', () => {
+  assert.equal(parseActiveTask(snapshot({ status: 'unknown', projectId: 'proj-2' }), 'proj-1'), null)
+})
+
+test('a task whose state could not be re-checked shows the verifying copy, not running', () => {
+  const task = parseActiveTask(snapshot({ status: 'running', stateUnverified: true }), 'proj-1')
+  assert.ok(task)
+  assert.equal(task?.stateUnverified, true)
+  const copy = activeTaskCopy(task!, at(30))
+  assert.match(copy.headline, /التحقق/)
+  assert.doesNotMatch(copy.headline, /يعمل الآن/)
+})
+
+test('stateUnverified is only true when the server says so', () => {
+  for (const value of [undefined, null, 'true', 1, false]) {
+    assert.equal(parseActiveTask(snapshot({ stateUnverified: value }), 'proj-1')?.stateUnverified, false, String(value))
+  }
+  assert.equal(parseActiveTask(snapshot(), 'proj-1')?.stateUnverified, false)
+})
+
+test('a confirmed active task keeps its normal copy', () => {
+  const task = parseActiveTask(snapshot({ status: 'running', stateUnverified: false }), 'proj-1')
+  const copy = activeTaskCopy(task!, at(30))
+  assert.match(copy.headline, /يعمل الآن/)
+  assert.equal(copy.elapsedText, 'يعمل منذ 0:30')
+})
+
+test('an unknown restored task is applied only for the same task id', () => {
+  const restored = parseActiveTask(snapshot({ status: 'unknown' }), 'proj-1')
+  assert.ok(restored)
+  assert.equal(shouldApplyRestore(null, restored), true)
+  assert.equal(shouldApplyRestore('task-1', restored), true)
+  assert.equal(shouldApplyRestore('task-2', restored), false)
+  assert.equal(shouldApplyRestore('task-1', restored, new Set(['task-1'])), false)
 })

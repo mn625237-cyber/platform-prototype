@@ -1,7 +1,11 @@
 import { getSessionFromRequest } from '../_lib/auth.js'
 import { getSql } from '../_lib/db.js'
-import { getSandboxByName, runOpencodeCommand, runShellCapture } from '../_lib/sandbox.js'
+import { getSandboxByName, readSandboxTicks, runOpencodeCommand, runShellCapture } from '../_lib/sandbox.js'
 import { buildOpencodeArgs, buildReadPrompt, buildWritePrompt, normalizeTaskMode } from '../_lib/opencode.js'
+import { buildOpencodeEnv } from '../_lib/opencode-config.js'
+import { stopTaskCommand } from '../_lib/sandbox-probe.js'
+import { LAUNCH_INTENT_LOST, startTaskAgent } from '../_lib/task-start.js'
+import { AGENT_EXEC_TIMEOUT_MS, STOP_UNCONFIRMED_MESSAGE } from '../_lib/task-timeout.js'
 import {
   DEFAULT_PROVIDER,
   PROVIDERS,
@@ -16,7 +20,10 @@ import {
   buildAgentRuntimeScript,
   parseAgentRuntimeOutput,
 } from '../_lib/agent-runtime.js'
-import { buildSnapshotScript, parseSnapshotTree } from '../_lib/changes.js'
+import { buildSnapshotScript, isTreeHash, parseSnapshotTree } from '../_lib/changes.js'
+import { READ_UNVERIFIED_MESSAGE } from '../_lib/read-verify.js'
+import { isActiveStatus, settledConflictBody } from '../_lib/task-response.js'
+import { setTaskNotice } from '../_lib/tasks.js'
 import {
   activeTaskConflictBody,
   createTask,
@@ -24,6 +31,8 @@ import {
   guardMissingBody,
   needsAttentionBody,
   updateTaskStatus,
+  markTerminalTask,
+  getTaskForUser,
   addMessage,
 } from '../_lib/tasks.js'
 import { json, badRequest, unauthorized, serverError, originOk, readJson } from '../_lib/http.js'
@@ -106,6 +115,11 @@ if (!originOk(req)) return badRequest('Invalid origin')
     const taskId = createResult.task.id
     await addMessage({ projectId: body.projectId, taskId, role: 'user', text: body.prompt })
 
+    // Set as soon as exec returns: after this point no proof can show the agent
+    // never ran, so the failure path must not finish the row as never_launched.
+    let launchedCommandId: string | null = null
+    let launchRecorded = false
+
     try {
 
       const sandbox = await getSandboxByName(project.sandbox_name)
@@ -117,44 +131,194 @@ if (!originOk(req)) return badRequest('Invalid origin')
       const runtime = parseAgentRuntimeOutput(runtimeProbe.stdout)
       if (!runtime.ready) {
         const msg = agentRuntimeFailureMessage(runtime)
-        await updateTaskStatus({ taskId, status: 'failed', errorMessage: msg })
+        // Nothing was launched yet, so this is the only proof available here.
+        // A cancel that won the race leaves the row untouched.
+        const finished = await markTerminalTask({
+          taskId,
+          target: 'failed',
+          proof: { kind: 'never_launched' },
+          errorMessage: msg,
+        })
+        if (!finished.ok) {
+          // Only a row that is still active may be reported as the project's
+          // active task; a cancel that won the race must free the client.
+          const current = await getTaskForUser(taskId, session.sub)
+          return json(
+            settledConflictBody({
+              taskId,
+              status: current?.status ?? null,
+              mode,
+              error: msg,
+              activeTaskId: isActiveStatus(current?.status) ? taskId : null,
+            }),
+            { status: 409 },
+          )
+        }
         return json({ taskId, status: 'failed', mode, error: msg }, { status: 502 })
       }
-      // Baseline must be taken before the agent runs so the summary covers this
-      // task only, not edits left uncommitted by earlier tasks.
+      // Baseline must be taken before the agent runs: write tasks need it for the
+      // change summary, and read tasks need it to prove the tree was not touched.
       let baselineTree: string | null = null
-      if (mode === 'write') {
-        try {
-          const snapshot = await runShellCapture(sandbox, buildSnapshotScript(directory, `/tmp/pb-base-${taskId}.index`))
-          baselineTree = parseSnapshotTree(snapshot.stdout)
-        } catch {
-          baselineTree = null
+      try {
+        const snapshot = await runShellCapture(sandbox, buildSnapshotScript(directory, `/tmp/pb-base-${taskId}.index`))
+        baselineTree = parseSnapshotTree(snapshot.stdout)
+      } catch {
+        baselineTree = null
+      }
+      if (mode === 'read' && !isTreeHash(baselineTree)) {
+        // Without a baseline a read task can never be verified, so it must not
+        // run at all. No command was launched yet, so this proof is valid.
+        const msg = READ_UNVERIFIED_MESSAGE['no-baseline']
+        const finished = await markTerminalTask({
+          taskId,
+          target: 'failed',
+          proof: { kind: 'never_launched' },
+          errorMessage: msg,
+        })
+        if (!finished.ok) {
+          // A concurrent cancel moved the row before this write: report the row
+          // as it is and never claim a status this request did not prove.
+          const current = await getTaskForUser(taskId, session.sub)
+          return json(
+            settledConflictBody({
+              taskId,
+              status: current?.status ?? null,
+              mode,
+              error: msg,
+              activeTaskId: isActiveStatus(current?.status) ? taskId : null,
+            }),
+            { status: 409 },
+          )
         }
+        return json({ taskId, status: 'failed', mode, error: msg }, { status: 502 })
       }
       const args = buildOpencodeArgs({
         prompt: mode === 'read' ? buildReadPrompt(body.prompt) : buildWritePrompt(body.prompt),
-        sessionId: project.opencode_session_id,
+        sessionId: mode === 'write' ? project.opencode_session_id : null,
         mode,
         model: modelCheck.ok ? modelCheck.cliModel : null,
       })
-      const { commandId, agentPidFile } = await runOpencodeCommand(sandbox, args, directory, key.env)
-      await sql`
-        UPDATE tasks SET
-          checkpoint = ${JSON.stringify({
-            commandId,
-            agentPidFile,
-            sandboxName: project.sandbox_name,
-            directory,
+      const env = mode === 'read' ? { ...key.env, ...buildOpencodeEnv() } : key.env
+      // The intent is recorded before any exec is requested, and the same id
+      // travels into the agent's environment as the group's ownership marker.
+      const launchId = crypto.randomUUID()
+      const intentTicks = await readSandboxTicks(sandbox)
+      const started = await startTaskAgent({
+        checkpoint: {
+          sandboxName: project.sandbox_name,
+          directory,
+          mode,
+          provider,
+          model: modelCheck.ok ? modelCheck.model : null,
+          paid: modelCheck.ok ? modelCheck.paid : PROVIDERS[provider].paid,
+          baselineTree,
+        },
+        launch: { id: launchId, intentTicks },
+        // A CAS while the row is still queued: if a cancel moved it first, no
+        // exec is requested at all.
+        recordIntent: async (checkpoint) => {
+          const recorded = await updateTaskStatus({
+            taskId,
+            status: 'queued',
+            checkpoint,
+            expectedStatuses: ['queued'],
+          })
+          if (recorded) launchRecorded = true
+          return recorded
+        },
+        startAgent: async () => {
+          const { commandId, agentPidFile } = await runOpencodeCommand(sandbox, args, directory, env, {
+            readOnly: mode === 'read',
+            timeoutMs: AGENT_EXEC_TIMEOUT_MS,
+            launchId,
+          })
+          launchedCommandId = commandId
+          return { commandId, agentPidFile }
+        },
+        // Checkpoint and `running` land in one update that only applies while the
+        // task is still queued, so a cancel that wins the race wins it for good.
+        commitRunning: async (checkpoint) =>
+          await updateTaskStatus({
+            taskId,
+            status: 'running',
+            checkpoint,
+            expectedStatuses: ['queued'],
+          }),
+        stopAgent: async (checkpoint) => await stopTaskCommand(checkpoint),
+      })
+
+      if (started.kind === 'not_started') {
+        const code = (started.error as { code?: unknown } | null)?.code
+        const current = await getTaskForUser(taskId, session.sub)
+        if (code === LAUNCH_INTENT_LOST) {
+          // The row moved before this launch asked for an exec: nothing ran.
+          return json(
+            settledConflictBody({
+              taskId,
+              status: current?.status ?? null,
+              mode,
+              error: 'أُلغيت المهمة قبل بدء الوكيل.',
+              activeTaskId: isActiveStatus(current?.status) ? taskId : null,
+            }),
+            { status: 409 },
+          )
+        }
+        // This path never reached `exec`, so `no_exec_call` is the honest proof.
+        const message = started.error instanceof Error ? started.error.message : 'تعذّر بدء الوكيل.'
+        const finished = await markTerminalTask({
+          taskId,
+          target: 'failed',
+          proof: { kind: 'no_exec_call', launchToken: launchId },
+          errorMessage: message,
+        })
+        if (!finished.ok) {
+          return json(
+            settledConflictBody({
+              taskId,
+              status: current?.status ?? null,
+              mode,
+              error: message,
+              activeTaskId: isActiveStatus(current?.status) ? taskId : null,
+            }),
+            { status: 409 },
+          )
+        }
+        return json({ taskId, status: 'failed', mode, error: message }, { status: 502 })
+      }
+
+      if (started.kind === 'started_unknown') {
+        // The exec may exist but no command id was ever obtained: the row keeps
+        // reserving the project, and a cancel can only close it with a proof.
+        const current = await getTaskForUser(taskId, session.sub)
+        return json(
+          settledConflictBody({
+            taskId,
+            status: current?.status ?? null,
             mode,
-            provider,
-            model: modelCheck.ok ? modelCheck.model : null,
-            paid: modelCheck.ok ? modelCheck.paid : PROVIDERS[provider].paid,
-            baselineTree,
-          })}::jsonb,
-          updated_at = now()
-        WHERE id = ${taskId}
-      `
-      await updateTaskStatus({ taskId, status: 'running' })
+            error: 'لم نتمكن من تأكيد بدء الوكيل. المهمة ما زالت تحتجز المشروع؛ ألغِها من الشريط أعلاه.',
+            activeTaskId: isActiveStatus(current?.status) ? taskId : null,
+          }),
+          { status: 409 },
+        )
+      }
+
+      if (started.kind === 'failed') {
+        if (started.stop !== 'stopped' && started.stop !== 'gone') {
+          // The agent was started and the row could not record it: keep the
+          // original error, but flag that the process may still be alive.
+          throw Object.assign(
+            started.error instanceof Error ? started.error : new Error('Sandbox run failed'),
+            { stopUnconfirmed: true },
+          )
+        }
+        throw started.error
+      }
+
+      if (started.kind === 'lost') {
+        // A cancel won while the agent was starting; it has been stopped.
+        return json({ taskId, status: 'cancelled', mode })
+      }
+
       return json({
         taskId,
         status: 'running',
@@ -164,13 +328,37 @@ if (!originOk(req)) return badRequest('Invalid origin')
         paid: modelCheck.ok ? modelCheck.paid : PROVIDERS[provider].paid,
       })
     } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Sandbox run failed'
-      await updateTaskStatus({
-        taskId,
-        status: 'failed',
-        errorMessage: redactSecrets(msg, [process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY]),
-      })
-      return json({ taskId, status: 'failed', mode, error: msg }, { status: 502 })
+      const raw = e instanceof Error ? e.message : 'Sandbox run failed'
+      const stopUnconfirmed =
+        typeof e === 'object' && e !== null && (e as { stopUnconfirmed?: boolean }).stopUnconfirmed === true
+      const msg = stopUnconfirmed ? `${raw} ${STOP_UNCONFIRMED_MESSAGE}` : raw
+      const secrets = [process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY]
+      const redacted = redactSecrets(msg, secrets)
+      const redactedUnconfirmed = redactSecrets(`${msg} ${STOP_UNCONFIRMED_MESSAGE}`, secrets)
+      try {
+        if (launchedCommandId === null && !launchRecorded) {
+          // Nothing was executed and no intent exists: `never_launched` holds.
+          await markTerminalTask({
+            taskId,
+            target: 'failed',
+            proof: { kind: 'never_launched' },
+            errorMessage: redacted,
+          })
+        } else {
+          // An exec may exist (or its intent was recorded): only the message is
+          // written. The status is never changed here, so the row stays reserved
+          // until a proof-bound transition closes it.
+          await setTaskNotice({
+            taskId,
+            errorMessage: redactedUnconfirmed,
+            expectedStatuses: ['queued', 'running'],
+          })
+        }
+      } catch {
+        // Losing the status write must never hide the original failure.
+      }
+      const finalStatus = launchedCommandId === null ? (launchRecorded ? 'unknown' : 'failed') : 'running'
+      return json({ taskId, status: finalStatus, mode, error: msg }, { status: 502 })
     }
   } catch (e) {
     return serverError(e instanceof Error ? e.message : 'Task creation failed')

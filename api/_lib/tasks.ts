@@ -1,5 +1,17 @@
 import { getSql } from './db.js'
+import { CANCEL_STILL_RUNNING_MESSAGE, CANCEL_UNPROVEN_MESSAGE } from './task-cancel.js'
 import { probeTaskCommand } from './sandbox-probe.js'
+import {
+  assertNotGenericTerminalWrite,
+  createSqlTerminalWriter,
+  markTerminal,
+  type AttemptClaim,
+  type LaunchPhase,
+  type LifecycleFacts,
+  type MarkTerminalResult,
+  type TerminalProof,
+  type TerminalTarget,
+} from './task-transitions.js'
 import {
   createGuardedTask,
   createSqlTaskStore,
@@ -63,25 +75,250 @@ export async function getTaskForUser(taskId: string, githubUserId: number): Prom
   return rows[0] ?? null
 }
 
+/**
+ * Returns true only when this call performed the transition. Passing
+ * `expectedStatuses` makes the update conditional, so two concurrent polls cannot
+ * both finalize the task and write the assistant message twice.
+ */
 export async function updateTaskStatus(params: {
   taskId: string
   status: TaskStatus
   errorMessage?: string | null
   checkpoint?: unknown
-}): Promise<void> {
+  expectedStatuses?: TaskStatus[]
+}): Promise<boolean> {
+  assertNotGenericTerminalWrite(params.status)
   const sql = getSql()
   const isStart = params.status === 'running'
   const isFinish = params.status === 'completed' || params.status === 'failed' || params.status === 'cancelled'
+  const rows = params.expectedStatuses && params.expectedStatuses.length > 0
+    ? (await sql`
+        UPDATE tasks SET
+          status = ${params.status},
+          error_message = COALESCE(${params.errorMessage ?? null}, error_message),
+          checkpoint = COALESCE(${params.checkpoint ? JSON.stringify(params.checkpoint) : null}::jsonb, checkpoint),
+          updated_at = now(),
+          started_at = CASE WHEN ${isStart} AND started_at IS NULL THEN now() ELSE started_at END,
+          finished_at = CASE WHEN ${isFinish} THEN now() ELSE finished_at END
+        WHERE id = ${params.taskId} AND status = ANY(${params.expectedStatuses})
+        RETURNING id
+      `) as { id: string }[]
+    : (await sql`
+        UPDATE tasks SET
+          status = ${params.status},
+          error_message = COALESCE(${params.errorMessage ?? null}, error_message),
+          checkpoint = COALESCE(${params.checkpoint ? JSON.stringify(params.checkpoint) : null}::jsonb, checkpoint),
+          updated_at = now(),
+          started_at = CASE WHEN ${isStart} AND started_at IS NULL THEN now() ELSE started_at END,
+          finished_at = CASE WHEN ${isFinish} THEN now() ELSE finished_at END
+        WHERE id = ${params.taskId}
+        RETURNING id
+      `) as { id: string }[]
+  return rows.length > 0
+}
+
+/** Updates only the checkpoint of an already-final row (no status change). */
+export async function updateFinalCheckpoint(params: {
+  taskId: string
+  status: TaskStatus
+  checkpoint: unknown
+}): Promise<boolean> {
+  const sql = getSql()
+  const rows = (await sql`
+    UPDATE tasks SET checkpoint = ${JSON.stringify(params.checkpoint)}::jsonb, updated_at = now()
+    WHERE id = ${params.taskId} AND status = ${params.status}
+    RETURNING id
+  `) as { id: string }[]
+  return rows.length > 0
+}
+
+/**
+ * The lifecycle facts a terminal write is conditional on. Until migration 003
+ * adds dedicated columns they live in the checkpoint JSONB.
+ */
+export async function readLifecycleFacts(taskId: string): Promise<LifecycleFacts | null> {
+  const sql = getSql()
+  const rows = (await sql`
+    SELECT status, checkpoint FROM tasks WHERE id = ${taskId} LIMIT 1
+  `) as { status: string; checkpoint: unknown }[]
+  const row = rows[0]
+  if (!row) return null
+  const checkpoint = (typeof row.checkpoint === 'object' && row.checkpoint !== null
+    ? (row.checkpoint as Record<string, unknown>)
+    : {}) as Record<string, unknown>
+  const text = (value: unknown): string | null =>
+    typeof value === 'string' && value.length > 0 ? value : null
+  const phase = text(checkpoint.launchPhase)
+  const epochRaw = checkpoint.stopEpoch
+  const epoch = typeof epochRaw === 'number' && Number.isFinite(epochRaw)
+    ? epochRaw
+    : typeof epochRaw === 'string' && /^\d+$/.test(epochRaw)
+      ? Number(epochRaw)
+      : 0
+  const outcome = text(checkpoint.stopAttemptOutcome)
+  const attemptsRaw = checkpoint.stopAttempts
+  const attempts =
+    typeof attemptsRaw === 'number' && Number.isFinite(attemptsRaw)
+      ? attemptsRaw
+      : typeof attemptsRaw === 'string' && /^\d+$/.test(attemptsRaw)
+        ? Number(attemptsRaw)
+        : 0
+  return {
+    status: row.status as TaskStatus,
+    launchId: text(checkpoint.launchId),
+    launchPhase: (phase ?? 'none') as LaunchPhase,
+    stopEpoch: epoch,
+    stopAttemptToken: text(checkpoint.stopAttemptToken),
+    stopAttemptOutcome:
+      outcome === 'proved' || outcome === 'still_running' || outcome === 'unknown' ? outcome : null,
+    stopAttempts: attempts,
+    cancelExhausted: checkpoint.cancelExhausted === true,
+    commandId: text(checkpoint.commandId),
+  }
+}
+
+export type StopClaimResult =
+  | { ok: true; epoch: number; token: string }
+  | { ok: false; reason: 'closed' | 'exhausted' | 'unsupported' }
+
+let indexReservesCancelling = false
+
+/**
+ * `cancelling` must stay inside the partial unique index, otherwise moving a row
+ * there releases the project lock while the agent may still run. Until migration
+ * 003 is applied the cancel path refuses to claim instead of opening that window.
+ */
+async function reservingIndexReady(): Promise<boolean> {
+  if (indexReservesCancelling) return true
+  try {
+    const rows = (await getSql()`
+      SELECT pg_get_indexdef(to_regclass('public.uniq_tasks_active_project')) AS def
+    `) as { def: string | null }[]
+    const def = rows[0]?.def ?? ''
+    if (def.includes('cancelling')) {
+      indexReservesCancelling = true
+      return true
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Claims the single open stop attempt for a task, atomically.
+ *
+ * The row moves to `cancelling` and gains a new epoch and token in the same
+ * statement, so two concurrent cancels can never both signal: the second one
+ * sees the open token and is refused. Re-claiming is only allowed after the
+ * previous attempt reported `still_running` (positive evidence the group is
+ * still ours), never after `unknown`.
+ */
+export async function claimStopAttempt(params: {
+  taskId: string
+  maxAttempts: number
+}): Promise<StopClaimResult> {
+  if (!(await reservingIndexReady())) return { ok: false, reason: 'unsupported' }
+  const sql = getSql()
+  const token = crypto.randomUUID()
+  const rows = (await sql`
+    UPDATE tasks SET
+      status = 'cancelling',
+      checkpoint = COALESCE(checkpoint, '{}'::jsonb) || jsonb_build_object(
+        'stopEpoch', COALESCE(NULLIF(checkpoint->>'stopEpoch', '')::int, 0) + 1,
+        'stopAttemptToken', ${token},
+        'stopAttemptOutcome', NULL,
+        'stopAttempts', COALESCE(NULLIF(checkpoint->>'stopAttempts', '')::int, 0) + 1,
+        'cancelExhausted', false
+      ),
+      updated_at = now()
+    WHERE id = ${params.taskId}
+      AND status IN ('queued', 'running', 'cancelling')
+      AND COALESCE(checkpoint->>'cancelExhausted', 'false') <> 'true'
+      AND COALESCE(NULLIF(checkpoint->>'stopAttempts', '')::int, 0) < ${params.maxAttempts}
+      AND (
+        COALESCE(checkpoint->>'stopAttemptToken', '') = ''
+        OR COALESCE(checkpoint->>'stopAttemptOutcome', '') = 'still_running'
+      )
+    RETURNING (checkpoint->>'stopEpoch') AS epoch, (checkpoint->>'stopAttemptToken') AS token
+  `) as { epoch: string; token: string }[]
+  const row = rows[0]
+  if (!row) {
+    const facts = await readLifecycleFacts(params.taskId)
+    if (!facts) return { ok: false, reason: 'closed' }
+    if (facts.status !== 'queued' && facts.status !== 'running' && facts.status !== 'cancelling') {
+      return { ok: false, reason: 'closed' }
+    }
+    return { ok: false, reason: 'exhausted' }
+  }
+  return { ok: true, epoch: Number(row.epoch), token: row.token }
+}
+
+/** Updates the visible error without touching the status (never un-reserves). */
+export async function setTaskNotice(params: {
+  taskId: string
+  errorMessage: string
+  expectedStatuses: TaskStatus[]
+}): Promise<boolean> {
+  const sql = getSql()
+  const rows = (await sql`
+    UPDATE tasks SET error_message = ${params.errorMessage}, updated_at = now()
+    WHERE id = ${params.taskId} AND status = ANY(${params.expectedStatuses})
+    RETURNING id
+  `) as { id: string }[]
+  return rows.length > 0
+}
+
+/** Records how an attempt ended, and parks the row once the budget is spent. */
+export async function recordStopOutcome(params: {
+  taskId: string
+  token: string
+  outcome: 'proved' | 'still_running' | 'unknown'
+  maxAttempts: number
+}): Promise<void> {
+  const sql = getSql()
   await sql`
     UPDATE tasks SET
-      status = ${params.status},
-      error_message = COALESCE(${params.errorMessage ?? null}, error_message),
-      checkpoint = COALESCE(${params.checkpoint ? JSON.stringify(params.checkpoint) : null}::jsonb, checkpoint),
-      updated_at = now(),
-      started_at = CASE WHEN ${isStart} AND started_at IS NULL THEN now() ELSE started_at END,
-      finished_at = CASE WHEN ${isFinish} THEN now() ELSE finished_at END
+      checkpoint = COALESCE(checkpoint, '{}'::jsonb) || jsonb_build_object(
+        'stopAttemptOutcome', ${params.outcome},
+        'cancelExhausted',
+          ${params.outcome} <> 'proved'
+          AND COALESCE(NULLIF(checkpoint->>'stopAttempts', '')::int, 0) >= ${params.maxAttempts}
+      ),
+      error_message = CASE
+        WHEN ${params.outcome} = 'proved' THEN error_message
+        ELSE ${params.outcome === 'still_running' ? CANCEL_STILL_RUNNING_MESSAGE : CANCEL_UNPROVEN_MESSAGE}
+      END,
+      updated_at = now()
     WHERE id = ${params.taskId}
+      AND status = 'cancelling'
+      AND checkpoint->>'stopAttemptToken' = ${params.token}
   `
+}
+
+/**
+ * The only way to finish a task. The decision is made against the facts the
+ * caller observed, and the write is a single conditional statement.
+ */
+export async function markTerminalTask(params: {
+  taskId: string
+  target: TerminalTarget
+  proof: TerminalProof
+  claim?: AttemptClaim
+  errorMessage?: string | null
+  checkpointPatch?: Record<string, unknown>
+}): Promise<MarkTerminalResult> {
+  const facts = await readLifecycleFacts(params.taskId)
+  if (!facts) return { ok: false, reason: 'task-missing' }
+  return await markTerminal(createSqlTerminalWriter(getSql()), {
+    taskId: params.taskId,
+    target: params.target,
+    facts,
+    proof: params.proof,
+    ...(params.claim ? { claim: params.claim } : {}),
+    ...(params.errorMessage === undefined ? {} : { errorMessage: params.errorMessage }),
+    ...(params.checkpointPatch ? { checkpointPatch: params.checkpointPatch } : {}),
+  })
 }
 
 export async function addMessage(params: {

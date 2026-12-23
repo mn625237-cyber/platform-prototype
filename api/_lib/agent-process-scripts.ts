@@ -59,8 +59,180 @@ export function buildAgentProbeScript(pidFile: string): string {
   ].join('\n')
 }
 
-/** Signals only the task's own process group; refuses unsafe group ids. */
-export function buildAgentSignalScript(pidFile: string, signal: 'TERM' | 'KILL'): string {
+/**
+ * Read-only identity probe: who is in the group, in which session, since when,
+ * and whether each member carries this launch's marker.
+ *
+ * The shell only *collects* raw /proc lines; every field is parsed in TypeScript
+ * so a `comm` containing spaces or parentheses cannot shift the columns. A member
+ * that ps reported but /proc could not describe is emitted with an empty body,
+ * which invalidates the probe instead of silently dropping the member.
+ */
+export function buildAgentIdentityProbeScript(pidFile: string): string {
+  return [
+    'set -u',
+    `pid_file=${quoteShell(pidFile)}`,
+    'if [ ! -f "$pid_file" ]; then echo "STATE=NO_PID_FILE"; exit 0; fi',
+    'pgid=$(tr -dc 0-9 < "$pid_file" 2>/dev/null || true)',
+    'if [ -z "$pgid" ]; then echo "STATE=BAD_PID_FILE"; exit 0; fi',
+    'echo "TARGET=$pgid"',
+    'if ! command -v ps >/dev/null 2>&1; then echo "STATE=UNREADABLE"; exit 0; fi',
+    'members=$(ps -eo pid=,pgid= 2>/dev/null | awk -v g="$pgid" \'$2 == g { print $1 }\')',
+    'if [ -z "$members" ]; then echo "STATE=READABLE"; echo "EMPTY=1"; exit 0; fi',
+    'for pid in $members; do',
+    '  echo "STAT=$pid $(cat "/proc/$pid/stat" 2>/dev/null || true)"',
+    '  echo "ENV=$pid $(tr \'\\0\' \'\\n\' < "/proc/$pid/environ" 2>/dev/null | sed -n \'s/^PB_LAUNCH_ID=//p\' | head -n 1)"',
+    'done',
+    'echo "STATE=READABLE"',
+  ].join('\n')
+}
+
+export type IdentityMember = {
+  pid: number
+  pgid: number
+  sessionId: number | null
+  state: string
+  startTime: number | null
+  markerReadable: boolean
+  launchMarker: string | null
+}
+
+export type IdentityProbe = {
+  /** READABLE means ps and /proc were read for every member; anything else is not evidence. */
+  state: 'READABLE' | 'NO_PID_FILE' | 'BAD_PID_FILE' | 'UNREADABLE'
+  target: number | null
+  members: IdentityMember[]
+}
+
+export type ProcStat = {
+  state: string
+  pgid: number
+  sessionId: number
+  startTime: number
+}
+
+/**
+ * Parses a `/proc/<pid>/stat` line.
+ *
+ * `comm` is wrapped in parentheses and may itself contain spaces and
+ * parentheses, so the fields are taken after the *last* `") "` in the line,
+ * never after the first. From there: state, ppid, pgrp, session, tty, tpgid,
+ * flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime, cstime,
+ * priority, nice, threads, itrealvalue, starttime.
+ */
+export function parseProcStat(raw: string): ProcStat | null {
+  const close = raw.lastIndexOf(') ')
+  if (close < 0) return null
+  const fields = raw.slice(close + 2).trim().split(/\s+/)
+  if (fields.length < 20) return null
+  const state = fields[0]
+  const pgid = Number(fields[2])
+  const sessionId = Number(fields[3])
+  const startTime = Number(fields[19])
+  if (state.length === 0) return null
+  if (!Number.isInteger(pgid) || !Number.isInteger(sessionId) || !Number.isInteger(startTime)) return null
+  return { state, pgid, sessionId, startTime }
+}
+
+/**
+ * Builds the probe result. Any member whose identity cannot be read or parsed —
+ * including its launch marker — makes the whole probe `UNREADABLE`: a partial
+ * picture may never be used to decide that a group is ours.
+ */
+export function parseIdentityProbeOutput(stdout: string | null): IdentityProbe {
+  const probe: IdentityProbe = { state: 'UNREADABLE', target: null, members: [] }
+  if (stdout === null) return probe
+
+  const stats = new Map<number, ProcStat | null>()
+  const markers = new Map<number, string>()
+  const declared = new Set<number>()
+  let readable = false
+
+  for (const line of stdout.split('\n')) {
+    const trimmed = line.trimEnd()
+    if (trimmed.startsWith('TARGET=')) {
+      const value = trimmed.slice('TARGET='.length)
+      probe.target = /^\d+$/.test(value) ? Number(value) : null
+      continue
+    }
+    if (trimmed.startsWith('STATE=')) {
+      const value = trimmed.slice('STATE='.length)
+      if (value === 'READABLE') readable = true
+      else if (value === 'NO_PID_FILE' || value === 'BAD_PID_FILE' || value === 'UNREADABLE') {
+        probe.state = value
+        return probe
+      }
+      continue
+    }
+    const statMatch = /^STAT=(\d+) ?(.*)$/.exec(trimmed)
+    if (statMatch) {
+      const pid = Number(statMatch[1])
+      declared.add(pid)
+      stats.set(pid, parseProcStat(statMatch[2] ?? ''))
+      continue
+    }
+    const envMatch = /^ENV=(\d+) ?(.*)$/.exec(trimmed)
+    if (envMatch) {
+      const pid = Number(envMatch[1])
+      declared.add(pid)
+      const value = (envMatch[2] ?? '').trim()
+      if (value.length > 0) markers.set(pid, value)
+    }
+  }
+
+  if (!readable || probe.target === null) return probe
+
+  const built: IdentityMember[] = []
+  for (const pid of declared) {
+    const stat = stats.get(pid)
+    // ps reported this pid; without its /proc line the group is not describable.
+    if (!stat) return probe
+    const marker = markers.get(pid) ?? null
+    built.push({
+      pid,
+      pgid: stat.pgid,
+      sessionId: stat.sessionId,
+      state: stat.state,
+      startTime: stat.startTime,
+      markerReadable: marker !== null,
+      launchMarker: marker,
+    })
+  }
+
+  if (built.some((member) => !member.markerReadable)) return probe
+  if (built.some((member) => member.pgid !== probe.target)) return probe
+
+  probe.members = built
+  probe.state = 'READABLE'
+  return probe
+}
+
+/**
+ * Signals only the task's own process group; refuses unsafe group ids.
+ *
+ * When `expectedPgid` is given the pid file is re-read and the signal is refused
+ * unless it still names exactly that group. This closes the window between the
+ * ownership proof (which read the file) and the signal (which would otherwise
+ * read it again, possibly after the agent rewrote it).
+ */
+export function buildAgentSignalScript(
+  pidFile: string,
+  signal: 'TERM' | 'KILL',
+  expectedPgid?: number,
+): string {
+  const pinned = typeof expectedPgid === 'number' && Number.isInteger(expectedPgid) ? expectedPgid : null
+  const pinnedLines =
+    pinned === null
+      ? []
+      : [
+          `expected=${pinned}`,
+          'if [ "$pgid" != "$expected" ]; then',
+          '  echo "RESULT=refused"',
+          '  echo "REASON=target-changed"',
+          '  echo "PGID=$pgid"',
+          '  exit 0',
+          'fi',
+        ]
   return [
     'set -u',
     `pid_file=${quoteShell(pidFile)}`,
@@ -68,6 +240,7 @@ export function buildAgentSignalScript(pidFile: string, signal: 'TERM' | 'KILL')
     'pgid=$(tr -dc \'0-9\' < "$pid_file" 2>/dev/null || true)',
     'if [ -z "$pgid" ]; then echo "RESULT=unknown"; echo "REASON=bad-pid-file"; exit 0; fi',
     'if [ "$pgid" -le 1 ] 2>/dev/null || [ "$pgid" = "$$" ]; then echo "RESULT=unknown"; echo "REASON=unsafe-pgid"; exit 0; fi',
+    ...pinnedLines,
     `if kill -${signal} -- "-$pgid" 2>/dev/null; then sent=sent`,
     `elif kill -${signal} "-$pgid" 2>/dev/null; then sent=sent`,
     'else sent=not-sent',
@@ -102,7 +275,11 @@ export function parseProbeOutput(stdout: string): ProbeOutput {
   return { state: 'UNKNOWN', reason: fields.get('REASON') ?? 'unparsable-output' }
 }
 
-export function parseSignalOutput(stdout: string): { result: 'sent' | 'not-sent' | 'unknown'; pgid?: string; reason?: string } {
+export function parseSignalOutput(stdout: string): {
+  result: 'sent' | 'not-sent' | 'unknown' | 'refused'
+  pgid?: string
+  reason?: string
+} {
   const fields = new Map<string, string>()
   for (const line of stdout.split('\n')) {
     const trimmed = line.trim()
@@ -111,6 +288,7 @@ export function parseSignalOutput(stdout: string): { result: 'sent' | 'not-sent'
   }
   const result = fields.get('RESULT')
   if (result === 'sent' || result === 'not-sent') return { result, pgid: fields.get('PGID') }
+  if (result === 'refused') return { result, pgid: fields.get('PGID'), reason: fields.get('REASON') }
   return { result: 'unknown', reason: fields.get('REASON') ?? 'unparsable-output' }
 }
 

@@ -1,5 +1,9 @@
 export type OpencodeMode = 'read' | 'write'
 
+// Mirrors READONLY_AGENT in opencode-config.ts; both modules stay import-free so
+// the test runner can load them directly, and a test asserts the two agree.
+export const READONLY_AGENT = 'readonly'
+
 // Same contract as isOpencodeSessionId in opencode-events.ts, kept local so this
 // module stays import-free (the test runner loads these files as plain .ts).
 const SESSION_ID = /^ses_[A-Za-z0-9]{6,}$/
@@ -19,13 +23,15 @@ export function buildOpencodeArgs(params: {
   model?: string | null
 }): string[] {
   const args: string[] = ['run']
-  // Only a real `ses_…` id continues a session; anything else (an old random
-  // UUID) would make OpenCode fail with "Session not found".
-  if (isSessionId(params.sessionId)) {
+  // Detached runs cannot reach another server, and a read task must not inherit
+  // an earlier session anyway, so only write tasks continue one.
+  if (params.mode === 'write' && isSessionId(params.sessionId)) {
     args.push('--session', params.sessionId)
   }
   if (params.mode === 'read') {
-    args.push('--agent', 'plan')
+    // No `--auto`: approvals nobody can answer would hang the run, and the
+    // agent already denies the tools it must not use.
+    args.push('--agent', READONLY_AGENT)
   } else {
     // Nobody is at the keyboard in a detached run; without this the agent
     // waits for edit/bash approvals that can never arrive.

@@ -33,7 +33,7 @@ const session = await getSessionFromRequest(req)
              checkpoint->>'mode' AS mode,
              checkpoint->>'stopUnconfirmed' AS stop_unconfirmed
       FROM tasks
-      WHERE project_id = ${projectId} AND status IN ('queued', 'running')
+      WHERE project_id = ${projectId} AND status IN ('queued', 'running', 'cancelling')
       ORDER BY created_at DESC
       LIMIT 1
     `) as {
