@@ -1,19 +1,17 @@
 import { getSandboxByName, runShellCapture } from './sandbox.js'
-import { readCheckpoint, type TaskCheckpoint } from './task-cancel.js'
+import { readCheckpoint, readLaunchRef, type LaunchRef } from './task-cancel.js'
 import type { LivenessState } from './task-guard.js'
+import { decideGroupOwnership, type GroupEvidence, type ProcessFacts } from './launch-identity.js'
+import { runStopSequence } from './task-stop-sequence.js'
 import {
+  buildAgentIdentityProbeScript,
   buildAgentProbeScript,
   buildAgentSignalScript,
   classifySandboxState,
   decideLiveness,
+  parseIdentityProbeOutput,
   parseSignalOutput,
 } from './agent-process-scripts.js'
-
-const STOP_ATTEMPTS = 10
-const STOP_DELAY_MS = 250
-const ESCALATE_AFTER_ATTEMPT = 4
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 type SandboxHandle = Awaited<ReturnType<typeof getSandboxByName>>
 
@@ -34,7 +32,28 @@ function readSandboxStatus(sandbox: SandboxHandle): string | null {
   }
 }
 
-async function probeWithSandbox(sandbox: SandboxHandle, ref: TaskCheckpoint): Promise<LivenessState> {
+export type SandboxState = 'down' | 'up' | 'unknown'
+
+/**
+ * A reported `stopped` sandbox is the only environmental proof that no process
+ * of any launch can run. A failed connection is *not* a stopped sandbox: it is
+ * `unknown`, so the caller keeps the project reserved.
+ */
+export async function readSandboxState(checkpoint: unknown): Promise<SandboxState> {
+  const ref = readLaunchRef(checkpoint)
+  if (!ref) return 'unknown'
+  const sandbox = await openSandbox(ref.sandboxName)
+  if (!sandbox) return 'unknown'
+  const scope = classifySandboxState(readSandboxStatus(sandbox))
+  if (scope === 'down') return 'down'
+  if (scope === 'up') return 'up'
+  return 'unknown'
+}
+
+async function probeWithSandbox(
+  sandbox: SandboxHandle,
+  ref: { agentPidFile: string | null },
+): Promise<LivenessState> {
   const sandboxStatus = readSandboxStatus(sandbox)
   const scope = classifySandboxState(sandboxStatus)
   if (scope === 'down') return 'stopped'
@@ -62,7 +81,11 @@ export async function probeTaskCommand(checkpoint: unknown): Promise<LivenessSta
   return probeWithSandbox(sandbox, ref)
 }
 
-async function sendSignal(sandbox: SandboxHandle, pidFile: string, signal: 'TERM' | 'KILL'): Promise<'sent' | 'not-sent' | 'unknown'> {
+async function sendSignal(
+  sandbox: SandboxHandle,
+  pidFile: string,
+  signal: 'TERM' | 'KILL',
+): Promise<'sent' | 'not-sent' | 'unknown'> {
   try {
     const out = await runShellCapture(sandbox, buildAgentSignalScript(pidFile, signal))
     if (out.exitCode !== 0) return 'unknown'
@@ -73,45 +96,125 @@ async function sendSignal(sandbox: SandboxHandle, pidFile: string, signal: 'TERM
 }
 
 /**
- * Stops only the task's own process group, waits for it with a bounded deadline
- * and escalates to SIGKILL once. `stopped` is returned only after the process
- * group is proven empty; otherwise `running`/`unknown` keeps the project busy.
+ * Collects the evidence needed to prove the group still belongs to this launch.
+ * A pid file that cannot be read, a missing marker, or unreadable /proc fields
+ * all yield `null`, which the caller must treat as "do not signal".
  */
-export async function stopTaskCommand(checkpoint: unknown): Promise<LivenessState> {
-  const ref = readCheckpoint(checkpoint)
-  if (!ref) return 'unknown'
-  const sandbox = await openSandbox(ref.sandboxName)
-  if (!sandbox) return 'unknown'
-
-  const scope = classifySandboxState(readSandboxStatus(sandbox))
-  if (scope === 'down') return 'stopped'
-  if (scope !== 'up') return 'unknown'
-  if (!ref.agentPidFile) return 'unknown'
-
-  // The SDK kill targets exactly this command id; the group signal below also
-  // reaches its descendants. Nothing outside this task's group is signalled.
+async function collectEvidence(sandbox: SandboxHandle, ref: LaunchRef): Promise<GroupEvidence | null> {
+  if (!ref.agentPidFile || !ref.launchId || ref.launchIntentTicks === null) return null
+  let stdout: string
   try {
-    const command = (await sandbox.getCommand(ref.commandId)) as unknown as {
+    const probe = await runShellCapture(sandbox, buildAgentIdentityProbeScript(ref.agentPidFile))
+    if (probe.exitCode !== 0) return null
+    stdout = probe.stdout
+  } catch {
+    return null
+  }
+  const parsed = parseIdentityProbeOutput(stdout)
+  if (parsed.state !== 'READABLE' || parsed.target === null) return null
+  const members: ProcessFacts[] = parsed.members.map((member) => ({
+    pid: member.pid,
+    pgid: member.pgid,
+    state: member.state,
+    sessionId: member.sessionId,
+    startTime: member.startTime,
+    markerReadable: member.markerReadable,
+    launchMarker: member.launchMarker,
+  }))
+  return {
+    pgid: parsed.target,
+    launchId: ref.launchId,
+    commandId: ref.commandId,
+    intentTime: ref.launchIntentTicks,
+    members,
+  }
+}
+
+export type CommandObservation = { known: boolean; running: boolean | null }
+
+/** Read-only view of the SDK's own record for this launch's exec. */
+export async function readCommandStatus(checkpoint: unknown): Promise<CommandObservation> {
+  const ref = readLaunchRef(checkpoint)
+  if (!ref?.commandId) return { known: false, running: null }
+  const sandbox = await openSandbox(ref.sandboxName)
+  if (!sandbox) return { known: false, running: null }
+  try {
+    const command = (await sandbox.getCommand(ref.commandId)) as unknown as { exitCode?: number | null }
+    const exitCode = command.exitCode ?? null
+    return { known: true, running: exitCode === null }
+  } catch {
+    return { known: false, running: null }
+  }
+}
+
+/** Kills exactly one exec through the SDK. It is never a group signal. */
+async function killCommandScoped(sandbox: SandboxHandle, commandId: string): Promise<boolean> {
+  try {
+    const command = (await sandbox.getCommand(commandId)) as unknown as {
       exitCode?: number | null
       kill?: (signal?: string) => Promise<unknown>
     }
     if (command.exitCode === null && typeof command.kill === 'function') {
       await command.kill('SIGTERM')
+      return true
     }
   } catch {
-    // the scoped group signal is the authoritative stop
+    // the command is gone or unreadable; the probe decides the rest
   }
+  return false
+}
 
-  if ((await sendSignal(sandbox, ref.agentPidFile, 'TERM')) !== 'sent') return 'unknown'
+export type OwnershipKind = 'owned' | 'foreign' | 'unknown'
 
-  for (let attempt = 0; attempt < STOP_ATTEMPTS; attempt += 1) {
-    await sleep(STOP_DELAY_MS)
-    const state = await probeWithSandbox(sandbox, ref)
-    if (state === 'stopped') return 'stopped'
-    if (state === 'unknown') return 'unknown'
-    if (attempt === ESCALATE_AFTER_ATTEMPT && (await sendSignal(sandbox, ref.agentPidFile, 'KILL')) !== 'sent') {
-      return 'unknown'
+export type StopAttempt = {
+  liveness: LivenessState
+  ownership: OwnershipKind
+  /** True only when a signal was delivered to a group proven to be ours. */
+  signalSent: boolean
+  commandKilled: boolean
+  reason?: string
+}
+
+/**
+ * One bounded stop attempt, with the sandbox as its only dependency. The signal
+ * order and the ownership gate live in `runStopSequence`, which is exercised
+ * directly by the test runner.
+ */
+export async function attemptStop(checkpoint: unknown): Promise<StopAttempt> {
+  const ref = readLaunchRef(checkpoint)
+  if (!ref) {
+    return { liveness: 'unknown', ownership: 'unknown', signalSent: false, commandKilled: false, reason: 'no-checkpoint' }
+  }
+  const sandbox = await openSandbox(ref.sandboxName)
+  if (!sandbox) {
+    return {
+      liveness: 'unknown',
+      ownership: 'unknown',
+      signalSent: false,
+      commandKilled: false,
+      reason: 'sandbox-unreachable',
     }
   }
-  return 'running'
+
+  const result = await runStopSequence({
+    hasPidFile: ref.agentPidFile !== null,
+    readState: async () => {
+      const scope = classifySandboxState(readSandboxStatus(sandbox))
+      return scope === 'down' ? 'down' : scope === 'up' ? 'up' : 'unknown'
+    },
+    evidence: async () => await collectEvidence(sandbox, ref),
+    decide: (evidence) => decideGroupOwnership(evidence),
+    killCommand: async () => (ref.commandId ? await killCommandScoped(sandbox, ref.commandId) : false),
+    signal: async (signal) =>
+      ref.agentPidFile ? await sendSignal(sandbox, ref.agentPidFile, signal) : 'not-sent',
+    probe: async () => await probeWithSandbox(sandbox, ref),
+  })
+
+  return result
+}
+
+/** Backwards-compatible wrapper: the stop result collapsed to liveness. */
+export async function stopTaskCommand(checkpoint: unknown): Promise<LivenessState> {
+  const attempt = await attemptStop(checkpoint)
+  return attempt.liveness
 }

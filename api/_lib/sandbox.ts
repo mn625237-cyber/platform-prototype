@@ -36,10 +36,13 @@ export async function runOpencodeCommand(
   args: string[],
   cwd?: string,
   env?: Record<string, string>,
-  opts?: { readOnly?: boolean; timeoutMs?: number },
+  opts?: { readOnly?: boolean; timeoutMs?: number; launchId?: string },
 ): Promise<SandboxRunResult> {
   const directory = cwd ?? '.'
   const { pidFile, scriptPath } = buildAgentPaths(crypto.randomUUID())
+  // The marker is how a stop attempt proves the group still belongs to us: a
+  // pid is only a number, and the environment cannot be rewritten after exec.
+  const runEnv = opts?.launchId ? { ...(env ?? {}), PB_LAUNCH_ID: opts.launchId } : env
 
   let gate: (() => Promise<void>) | null = null
   if (opts?.readOnly) {
@@ -67,8 +70,8 @@ export async function runOpencodeCommand(
       // commands, so it kills the agent even if this function never gets to run.
       const limits = opts?.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}
       return agentScope === 'PGID'
-        ? sandbox.runCommand({ cmd: 'setsid', args: [scriptPath, ...args], detached: true, ...(env ? { env } : {}), ...limits })
-        : sandbox.runCommand({ cmd: scriptPath, args, detached: true, ...(env ? { env } : {}), ...limits })
+        ? sandbox.runCommand({ cmd: 'setsid', args: [scriptPath, ...args], detached: true, ...(runEnv ? { env: runEnv } : {}), ...limits })
+        : sandbox.runCommand({ cmd: scriptPath, args, detached: true, ...(runEnv ? { env: runEnv } : {}), ...limits })
     },
   })
 
@@ -77,6 +80,17 @@ export async function runOpencodeCommand(
   // Without setsid the group is shared with the runner, so scoped killing and
   // verification are impossible: do not advertise a pid file we cannot trust.
   return { commandId: id, agentPidFile: scope === 'PGID' ? pidFile : null }
+}
+
+/** Reads the sandbox clock in /proc/uptime ticks, the same clock as process start times. */
+export async function readSandboxTicks(sandbox: Sandbox): Promise<number | null> {
+  try {
+    const out = await runShellCapture(sandbox, "awk '{printf \"%d\", $1*100}' /proc/uptime 2>/dev/null || true")
+    const value = out.stdout.trim()
+    return /^\d+$/.test(value) ? Number(value) : null
+  } catch {
+    return null
+  }
 }
 
 export async function getCommandStatus(sandbox: Sandbox, commandId: string): Promise<SandboxCommandStatus> {

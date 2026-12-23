@@ -20,7 +20,13 @@ import {
   summarizeChanges,
   type ChangeSummary,
 } from '../../_lib/changes.js'
-import { probeTaskCommand, stopTaskCommand } from '../../_lib/sandbox-probe.js'
+import {
+  attemptStop,
+  probeTaskCommand,
+  readCommandStatus,
+  readSandboxState,
+  stopTaskCommand,
+} from '../../_lib/sandbox-probe.js'
 import { READ_UNVERIFIED_MESSAGE, decideReadVerification, type ReadVerification } from '../../_lib/read-verify.js'
 import {
   STATE_UNVERIFIED_MESSAGE,
@@ -34,12 +40,15 @@ import {
   decideStopOutcome,
   decideTaskTimeout,
 } from '../../_lib/task-timeout.js'
+import { planCancelAfterAttempt } from '../../_lib/task-cancel-flow.js'
 import { getSql } from '../../_lib/db.js'
 import { json, badRequest, unauthorized, notFound, serverError } from '../../_lib/http.js'
 
 export const config = { runtime: 'nodejs' as const }
 
 type Checkpoint = {
+  stopAttemptToken?: string
+  stopEpoch?: number
   commandId?: string
   launchId?: string | null
   sandboxName?: string
@@ -78,6 +87,105 @@ async function commandExitProof(
   } catch {
     return null
   }
+}
+
+/**
+ * Request-driven recovery for a row left in `cancelling` (the cancel request was
+ * answered, dropped, or the page closed). Bounded and proof-bound: it never
+ * signals on its own, and never leaves `cancelling` for anything but `cancelled`.
+ */
+async function recoverCancellingTask(params: {
+  taskId: string
+  projectId: string
+  checkpoint: Checkpoint
+  userId: number
+}): Promise<string> {
+  const token = typeof params.checkpoint.stopAttemptToken === 'string' ? params.checkpoint.stopAttemptToken : null
+  if (!token) return 'cancelling'
+
+  if ((await readSandboxState(params.checkpoint)) === 'down') {
+    const finished = await markTerminalTask({
+      taskId: params.taskId,
+      target: 'cancelled',
+      proof: { kind: 'sandbox_down' },
+    })
+    if (finished.ok) {
+      await addMessage({
+        projectId: params.projectId,
+        taskId: params.taskId,
+        role: 'system',
+        text: 'أُلغيت المهمة بعد توقف بيئة التنفيذ.',
+      })
+      return 'cancelled'
+    }
+    const current = await getTaskForUser(params.taskId, params.userId)
+    return current?.status ?? 'cancelling'
+  }
+
+  const command = await readCommandStatus(params.checkpoint)
+  if (command.known && command.running === false && params.checkpoint.commandId) {
+    const finished = await markTerminalTask({
+      taskId: params.taskId,
+      target: 'cancelled',
+      proof: { kind: 'cancel_exited', commandId: params.checkpoint.commandId, claimToken: token },
+    })
+    if (finished.ok) {
+      await addMessage({
+        projectId: params.projectId,
+        taskId: params.taskId,
+        role: 'system',
+        text: 'أُلغيت المهمة وتوقف الوكيل.',
+      })
+      return 'cancelled'
+    }
+    const current = await getTaskForUser(params.taskId, params.userId)
+    return current?.status ?? 'cancelling'
+  }
+
+  const attempt = await attemptStop(params.checkpoint)
+  const decision = planCancelAfterAttempt({
+    status: 'cancelling',
+    launchId: params.checkpoint.launchId ?? null,
+    commandId: params.checkpoint.commandId ?? null,
+    claimToken: token,
+    ownership: attempt.ownership,
+    signalSent: attempt.signalSent,
+    liveness: attempt.liveness,
+    commandKnown: command.known,
+    commandRunning: command.running,
+  })
+  if (decision.kind === 'finalize') {
+    const launchId = params.checkpoint.launchId ?? ''
+    const epoch = typeof params.checkpoint.stopEpoch === 'number' ? params.checkpoint.stopEpoch : 0
+    const finished = await markTerminalTask({
+      taskId: params.taskId,
+      target: 'cancelled',
+      proof:
+        decision.proof.kind === 'signal_verified'
+          ? {
+              kind: 'signal_verified',
+              launchId: decision.proof.launchId ?? '',
+              commandId: decision.proof.commandId ?? '',
+            }
+          : {
+              kind: 'cancel_exited',
+              commandId: decision.proof.commandId ?? '',
+              claimToken: token,
+            },
+      // A signal-verified close is bound to the attempt that produced it.
+      ...(decision.proof.kind === 'signal_verified' ? { claim: { token, epoch, launchId } } : {}),
+    })
+    if (finished.ok) {
+      await addMessage({
+        projectId: params.projectId,
+        taskId: params.taskId,
+        role: 'system',
+        text: 'أُلغيت المهمة وتوقف الوكيل.',
+      })
+      return 'cancelled'
+    }
+  }
+  return 'cancelling'
 }
 
 export async function GET(req: Request): Promise<Response> {
@@ -429,6 +537,17 @@ const session = await getSessionFromRequest(req)
           }
         }
       }
+    }
+
+    if (status === 'cancelling') {
+      // Terminal-bound: a cancelling row may only become `cancelled`, and only
+      // with a proof. Nothing here may write completed or failed.
+      status = await recoverCancellingTask({
+        taskId,
+        projectId: task.project_id,
+        checkpoint,
+        userId: session.sub,
+      })
     }
 
     // No path may answer with a status the row no longer has: a cancel that won

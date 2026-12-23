@@ -165,7 +165,8 @@ export function createSqlTaskStore(sql: SqlTag): TaskStore {
     async markFailed(taskId, reason) {
       // Only rows with no recorded launch can be finished here: the probe this
       // path relies on is not bound to a launch id, so it can never prove that a
-      // launched agent is gone.
+      // launched agent is gone. A row being cancelled is never touched either:
+      // leaving `cancelling` requires a stop proof, not a liveness guess.
       await sql`
         UPDATE tasks SET
           status = 'failed',

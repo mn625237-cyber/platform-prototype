@@ -59,6 +59,108 @@ export function buildAgentProbeScript(pidFile: string): string {
   ].join('\n')
 }
 
+/**
+ * Read-only identity probe: who is in the group, in which session, since when,
+ * and whether each member carries this launch's marker.
+ *
+ * A pid/pgid is only a number, so a group is never signalled on the strength of
+ * `ps` membership alone. Fields are read from /proc (same clock as the intent
+ * ticks recorded at launch), and `/proc/<pid>/stat` is parsed after dropping the
+ * `comm` field, which may itself contain spaces or parentheses.
+ */
+export function buildAgentIdentityProbeScript(pidFile: string): string {
+  return [
+    'set -u',
+    `pid_file=${quoteShell(pidFile)}`,
+    'if [ ! -f "$pid_file" ]; then echo "STATE=NO_PID_FILE"; exit 0; fi',
+    "pgid=$(tr -dc '0-9' < \"$pid_file\" 2>/dev/null || true)",
+    'if [ -z "$pgid" ]; then echo "STATE=BAD_PID_FILE"; exit 0; fi',
+    'echo "TARGET=$pgid"',
+    'if ! command -v ps >/dev/null 2>&1; then echo "STATE=UNREADABLE"; exit 0; fi',
+    'members=$(ps -eo pid=,pgid= 2>/dev/null | awk -v g="$pgid" \'$2 == g { print $1 }\')',
+    'if [ -z "$members" ]; then echo "STATE=READABLE"; echo "EMPTY=1"; exit 0; fi',
+    'for pid in $members; do',
+    '  stat=$(cat "/proc/$pid/stat" 2>/dev/null || true)',
+    '  if [ -z "$stat" ]; then echo "MEMBER=$pid|?|?|?|?|?"; continue; fi',
+    '  rest=${stat#*) }',
+    '  set -- $rest',
+    '  state=$1',
+    '  pgrp=$3',
+    '  sid=$4',
+    '  start=$20',
+    '  marker=$(tr \'\\0\' \'\\n\' < "/proc/$pid/environ" 2>/dev/null | sed -n \'s/^PB_LAUNCH_ID=//p\' | head -n 1)',
+    '  echo "MEMBER=$pid|$pgrp|$sid|$state|$start|$marker"',
+    'done',
+    'echo "STATE=READABLE"',
+  ].join('\n')
+}
+
+export type IdentityMember = {
+  pid: number
+  pgid: number
+  sessionId: number | null
+  state: string
+  startTime: number | null
+  markerReadable: boolean
+  launchMarker: string | null
+}
+
+export type IdentityProbe = {
+  /** READABLE means ps and /proc were read; anything else is not evidence. */
+  state: 'READABLE' | 'NO_PID_FILE' | 'BAD_PID_FILE' | 'UNREADABLE'
+  target: number | null
+  members: IdentityMember[]
+}
+
+function toInt (value: string | undefined): number | null {
+  if (value === undefined) return null
+  if (!/^\d+$/.test(value)) return null
+  return Number(value)
+}
+
+/**
+ * A member line is only usable when every identity field is present. A single
+ * unreadable field marks that member unreadable rather than guessing, and the
+ * ownership decision then refuses to signal.
+ */
+export function parseIdentityProbeOutput(stdout: string | null): IdentityProbe {
+  const probe: IdentityProbe = { state: 'UNREADABLE', target: null, members: [] }
+  if (stdout === null) return probe
+  for (const line of stdout.split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed.startsWith('TARGET=')) {
+      probe.target = toInt(trimmed.slice('TARGET='.length))
+      continue
+    }
+    if (trimmed.startsWith('STATE=')) {
+      const value = trimmed.slice('STATE='.length)
+      if (value === 'READABLE' || value === 'NO_PID_FILE' || value === 'BAD_PID_FILE' || value === 'UNREADABLE') {
+        probe.state = value
+      }
+      continue
+    }
+    if (!trimmed.startsWith('MEMBER=')) continue
+    const parts = trimmed.slice('MEMBER='.length).split('|')
+    if (parts.length !== 6) continue
+    const [pidRaw, pgidRaw, sidRaw, state, startRaw, markerRaw] = parts
+    const pid = toInt(pidRaw)
+    const pgid = toInt(pgidRaw)
+    if (pid === null || pgid === null) continue
+    const marker = markerRaw.length > 0 && markerRaw !== '?' ? markerRaw : null
+    probe.members.push({
+      pid,
+      pgid,
+      sessionId: toInt(sidRaw),
+      state: state.length > 0 ? state : '?',
+      startTime: toInt(startRaw),
+      markerReadable: marker !== null,
+      launchMarker: marker,
+    })
+  }
+  if (probe.state === 'READABLE' && probe.target === null) probe.state = 'UNREADABLE'
+  return probe
+}
+
 /** Signals only the task's own process group; refuses unsafe group ids. */
 export function buildAgentSignalScript(pidFile: string, signal: 'TERM' | 'KILL'): string {
   return [

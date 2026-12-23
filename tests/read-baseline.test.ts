@@ -54,7 +54,7 @@ test('a failure after a launch never writes never_launched', () => {
   assert.match(createRoute, /let launchedCommandId: string \| null = null/)
   assert.match(createRoute, /launchedCommandId = commandId/)
   const catchBlock = createRoute.slice(createRoute.indexOf('} catch (e) {\n      const raw'))
-  const guard = catchBlock.indexOf('if (launchedCommandId === null)')
+  const guard = catchBlock.indexOf('if (launchedCommandId === null && !launchRecorded)')
   const neverLaunched = catchBlock.indexOf("proof: { kind: 'never_launched' }")
   assert.ok(guard > 0, 'the failure path must branch on whether exec started')
   assert.ok(neverLaunched > guard, 'never_launched must be used only before a launch')
@@ -63,9 +63,13 @@ test('a failure after a launch never writes never_launched', () => {
     /expectedStatuses: \['queued', 'running'\]/,
     'a launched-but-unprovable task stays active',
   )
-  assert.match(catchBlock, /launchedCommandId === null \? 'failed' : 'running'/)
+  assert.match(catchBlock, /launchedCommandId === null \? \(launchRecorded \? 'unknown' : 'failed'\) : 'running'/)
 })
 
 test('the failure response never claims failed once the agent may be alive', () => {
-  assert.match(createRoute, /const finalStatus = launchedCommandId === null \? 'failed' : 'running'/)
+  assert.match(
+    createRoute,
+    /const finalStatus = launchedCommandId === null \? \(launchRecorded \? 'unknown' : 'failed'\) : 'running'/,
+    'a launch whose id was lost may not be reported as failed',
+  )
 })

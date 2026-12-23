@@ -88,6 +88,8 @@ function App() {
   const [taskProvider, setTaskProvider] = useState<string | null>(null)
   const [taskModel, setTaskModel] = useState<string | null>(null)
   const [taskNotice, setTaskNotice] = useState('')
+  const [taskNeedsAttention, setTaskNeedsAttention] = useState(false)
+  const [pollNonce, setPollNonce] = useState(0)
   const [blockedTaskId, setBlockedTaskId] = useState<string | null>(null)
   const [cancelling, setCancelling] = useState(false)
   const [messagesVersion, setMessagesVersion] = useState(0)
@@ -308,6 +310,7 @@ function App() {
         if (typeof data.task.model === 'string') setTaskModel(data.task.model)
         if (Array.isArray(data.messages)) setMessages(parseChatMessages(data.messages))
         if (terminal.has(data.task.status)) {
+          setTaskNeedsAttention(false)
           setTaskChanges(asTaskChanges(data.task.changes))
           setTaskNotice(taskOutcomeNotice({ status: data.task.status, error: data.task.error ?? null }))
           setSending(false)
@@ -329,7 +332,7 @@ function App() {
       active = false
       if (timeout) window.clearTimeout(timeout)
     }
-  }, [currentTaskId])
+  }, [currentTaskId, pollNonce])
 
   // A one-second clock keeps the elapsed label honest without refetching.
   useEffect(() => {
@@ -401,6 +404,7 @@ function App() {
       }
       setMessage('')
       setTaskNotice('')
+      setTaskNeedsAttention(false)
       setBlockedTaskId(null)
       setTaskOwnerProjectId(selectedProject.id)
       currentTaskIdRef.current = data.taskId
@@ -421,6 +425,7 @@ function App() {
     try {
       const outcome = await requestTaskCancel(taskId)
       if (outcome.kind === 'cancelled') {
+        setTaskNeedsAttention(false)
         retireTaskId(taskId)
         if (currentTaskId === taskId) {
           setTrackedTaskId(null)
@@ -440,8 +445,20 @@ function App() {
         setMessagesVersion((value) => value + 1)
         return
       }
+      if (outcome.kind === 'error') {
+        setChatError(outcome.message)
+        return
+      }
       // Still running (or the stop is not proven yet): the task keeps the project.
-      setChatError(outcome.message)
+      setTaskNeedsAttention(outcome.needsAttention)
+      if (outcome.needsAttention) {
+        // A stuck stop is not a transient error: it needs the user to act.
+        setTaskNotice(outcome.message)
+        setTaskStatus(outcome.status ?? 'cancelling')
+        setMessagesVersion((value) => value + 1)
+      } else {
+        setChatError(outcome.message)
+      }
     } finally {
       setCancelling(false)
     }
@@ -765,7 +782,18 @@ function App() {
             )}
 
             {taskNotice && !chatError && (
-              <div className="task-notice">{taskNotice}</div>
+              <div className={`task-notice${taskNeedsAttention ? ' is-attention' : ''}`}>
+                {taskNotice}
+                {taskNeedsAttention && (
+                  <button
+                    type="button"
+                    className="task-notice-action"
+                    onClick={() => setPollNonce((value) => value + 1)}
+                  >
+                    إعادة فحص الحالة
+                  </button>
+                )}
+              </div>
             )}
 
             {selectedProject && sessionStatus === 'ready' && (

@@ -17,6 +17,39 @@ const FINISHED = new Set(['completed', 'failed', 'cancelled'])
 
 export type TaskCheckpoint = { commandId: string; sandboxName: string; agentPidFile: string | null }
 
+/** The launch bookkeeping a stop attempt needs, whether or not an exec was recorded. */
+export type LaunchRef = {
+  sandboxName: string
+  commandId: string | null
+  agentPidFile: string | null
+  launchId: string | null
+  /** /proc/uptime ticks at intent, the same clock as /proc/<pid>/stat starttime. */
+  launchIntentTicks: number | null
+}
+
+export function readLaunchRef(value: unknown): LaunchRef | null {
+  if (typeof value !== 'object' || value === null) return null
+  const record = value as Record<string, unknown>
+  const str = (input: unknown): string | null =>
+    typeof input === 'string' && input.length > 0 ? input : null
+  const sandboxName = str(record.sandboxName)
+  if (!sandboxName) return null
+  const ticksRaw = record.launchIntentTicks
+  const ticks =
+    typeof ticksRaw === 'number' && Number.isFinite(ticksRaw)
+      ? ticksRaw
+      : typeof ticksRaw === 'string' && /^\d+$/.test(ticksRaw)
+        ? Number(ticksRaw)
+        : null
+  return {
+    sandboxName,
+    commandId: str(record.commandId),
+    agentPidFile: str(record.agentPidFile),
+    launchId: str(record.launchId),
+    launchIntentTicks: ticks,
+  }
+}
+
 export function readCheckpoint(value: unknown): TaskCheckpoint | null {
   if (typeof value !== 'object' || value === null) return null
   const record = value as Record<string, unknown>
@@ -89,17 +122,58 @@ export async function resolveCancellation(
   }
 }
 
-export function cancelPendingBody(outcome: { reason: string; status: string }): {
+/** Wording for a stop that was attempted and cannot be confirmed yet. */
+export const CANCEL_STILL_RUNNING_MESSAGE =
+  'لم يؤكد الوكيل توقفه بعد، وما زالت المهمة تحتجز المشروع. أعد المحاولة بعد قليل.'
+
+/** Wording for a stop that could not even be attempted safely. */
+export const CANCEL_UNPROVEN_MESSAGE =
+  'تعذّر إثبات ملكية عملية الوكيل، لذلك لم تُرسل أي إشارة إيقاف وما زالت المهمة تحتجز المشروع. راجع لوحة Vercel Sandbox.'
+
+export type CancelPendingReason =
+  | 'stop_unconfirmed'
+  | 'liveness_unknown'
+  | 'insufficient_data'
+  | 'ownership_unproven'
+  | 'attempt_in_flight'
+  | 'attempts_exhausted'
+  | 'state_not_supported'
+
+export type CancelPendingBody = {
   error: 'cancel_pending'
   message: string
   reason: string
   status: string
-} {
+  /** False once the bounded attempts are spent: a retry cannot signal again. */
+  retryable: boolean
+  needsAttention: boolean
+}
+
+const REASON_MESSAGES: Record<string, string> = {
+  attempt_in_flight: 'طلب إلغاء آخر قيد التنفيذ لهذه المهمة، ولم تُرسل أي إشارة جديدة. أعد المحاولة بعد قليل.',
+  attempts_exhausted:
+    'استُنفدت محاولات الإيقاف المسموحة دون إثبات التوقف، ولم تُرسل أي إشارة جديدة. أوقف الصندوق من لوحة Vercel ثم أعد المحاولة.',
+  ownership_unproven: CANCEL_UNPROVEN_MESSAGE,
+  state_not_supported: 'حالة الإلغاء الجديدة غير مدعومة في قاعدة البيانات بعد؛ لم تُغيَّر حالة المهمة.',
+  stop_unconfirmed: CANCEL_STILL_RUNNING_MESSAGE,
+  liveness_unknown: 'تعذّر التحقق من حالة الوكيل الآن، وما زالت المهمة تحتجز المشروع. أعد المحاولة بعد قليل.',
+  insufficient_data: 'لا تتوفر بيانات كافية لإثبات توقف الوكيل، وما زالت المهمة تحتجز المشروع.',
+}
+
+export function cancelPendingBody(outcome: {
+  reason: CancelPendingReason | string
+  status: string
+  retryable?: boolean
+  attemptsLeft?: number
+}): CancelPendingBody {
+  const reason = outcome.reason
   return {
     error: 'cancel_pending',
-    message:
-      'لم نتمكن بعد من تأكيد توقف الوكيل، لذلك ما زالت المهمة تحتجز المشروع. أعد المحاولة بعد قليل.',
-    reason: outcome.reason,
+    message: REASON_MESSAGES[reason] ?? CANCEL_STILL_RUNNING_MESSAGE,
+    reason,
     status: outcome.status,
+    retryable: outcome.retryable ?? reason !== 'attempts_exhausted',
+    needsAttention: reason === 'attempts_exhausted' || reason === 'ownership_unproven',
+    ...(typeof outcome.attemptsLeft === 'number' ? { attemptsLeft: outcome.attemptsLeft } : {}),
   }
 }

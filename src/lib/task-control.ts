@@ -2,7 +2,14 @@ import { describeApiError, describeNetworkError, describeTaskError } from './api
 
 export type CancelOutcome =
   | { kind: 'cancelled'; status: string }
-  | { kind: 'pending'; message: string; status: string | null }
+  | {
+      kind: 'pending'
+      message: string
+      status: string | null
+      reason: string | null
+      retryable: boolean
+      needsAttention: boolean
+    }
   | { kind: 'error'; message: string }
 
 const FINISHED_STATUSES = new Set(['completed', 'failed', 'cancelled'])
@@ -33,9 +40,14 @@ export function parseCancelResult(httpStatus: number, payload: unknown): CancelO
   }
   if (httpStatus === 409 && body.error === 'cancel_pending') {
     const message = readMessage(payload)
+    const reason = typeof body.reason === 'string' ? body.reason : null
     return {
       kind: 'pending',
       status,
+      reason,
+      // The server owns the budget: a retry may only be offered when it says so.
+      retryable: body.retryable !== false,
+      needsAttention: body.needsAttention === true,
       message: message
         ? describeApiError({ status: httpStatus, error: message, context: 'cancel' })
         : 'لم نتمكن بعد من تأكيد توقف الوكيل، والمهمة ما زالت تحتجز المشروع.',
