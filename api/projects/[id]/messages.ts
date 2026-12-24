@@ -2,6 +2,7 @@ import { getSessionFromRequest } from '../../_lib/auth.js'
 import { getSql } from '../../_lib/db.js'
 import { listMessages } from '../../_lib/tasks.js'
 import { json, badRequest, unauthorized, notFound, serverError } from '../../_lib/http.js'
+import { safeMessage } from '../../_lib/redact.js'
 
 export const config = { runtime: 'nodejs' as const }
 
@@ -76,6 +77,6 @@ const session = await getSessionFromRequest(req)
       })),
     })
   } catch (e) {
-    return serverError(e instanceof Error ? e.message : 'Failed to load messages')
+    return serverError(safeMessage(e, 'Failed to load messages'))
   }
 }
