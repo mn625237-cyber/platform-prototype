@@ -1,5 +1,14 @@
 import { getSessionFromRequest } from '../../_lib/auth.js'
-import { badRequest, json, notFound, originOkStrict, readJson, serverError, unauthorized } from '../../_lib/http.js'
+import {
+  BodyTooLargeError,
+  badRequest,
+  json,
+  notFound,
+  originOkStrict,
+  readJsonLimited,
+  serverError,
+  unauthorized,
+} from '../../_lib/http.js'
 import { safeMessage } from '../../_lib/redact.js'
 import { findSpec, listSpecs, type Risk } from '../../_lib/integrations/catalog.js'
 import { toActionView } from '../../_lib/integrations/secrets.js'
@@ -55,7 +64,13 @@ export async function handleActionRequest(req: Request, deps: RouteDeps): Promis
     return json({ error: 'payload_too_large' }, { status: 413 })
   }
 
-  const body = await readJson<ActionBody>(req)
+  let body: ActionBody | null
+  try {
+    body = await readJsonLimited<ActionBody>(req, MAX_BODY_BYTES)
+  } catch (e) {
+    if (e instanceof BodyTooLargeError) return json({ error: 'payload_too_large' }, { status: 413 })
+    throw e
+  }
   if (!body || typeof body.scopeId !== 'string') return badRequest('Missing scope')
   if (typeof body.risk !== 'string' || !RISKS.includes(body.risk as Risk)) return badRequest('Unknown risk')
   const serialized = JSON.stringify(body.payload ?? null)

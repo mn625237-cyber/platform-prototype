@@ -113,3 +113,48 @@ export async function readJson<T>(req: Request): Promise<T | null> {
     return null
   }
 }
+
+/** Thrown by `readJsonLimited` when a body exceeds the cap, whatever it claims. */
+export class BodyTooLargeError extends Error {
+  readonly limit: number
+
+  constructor(limit: number) {
+    super('body too large')
+    this.name = 'BodyTooLargeError'
+    this.limit = limit
+  }
+}
+
+/**
+ * Read a JSON body with a hard byte cap that is enforced on the bytes that
+ * arrive. A declared `content-length` is a hint an attacker controls, so the
+ * loop counts what it actually receives and stops as soon as the cap is passed.
+ */
+export async function readJsonLimited<T>(req: Request, maxBytes: number): Promise<T | null> {
+  const stream = req.body
+  if (!stream) return null
+  const reader = stream.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw new BodyTooLargeError(maxBytes)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  if (total === 0) return null
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as T
+  } catch {
+    return null
+  }
+}

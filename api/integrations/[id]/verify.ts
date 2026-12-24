@@ -4,7 +4,7 @@ import { safeMessage } from '../../_lib/redact.js'
 import { findSpec } from '../../_lib/integrations/catalog.js'
 import { emptyState } from '../../_lib/integrations/state.js'
 import { toView } from '../../_lib/integrations/secrets.js'
-import { IllegalTransitionError, getState, saveState } from '../../_lib/integrations/store.js'
+import { IllegalTransitionError, claimProbe, getState, saveState } from '../../_lib/integrations/store.js'
 import { liveDeps, pathParam, type RouteDeps } from '../../_lib/integrations/route-helpers.js'
 import { verifyIntegration } from '../../_lib/integrations/verify.js'
 
@@ -29,20 +29,14 @@ export async function handleVerify(req: Request, deps: RouteDeps): Promise<Respo
 
   try {
     const sql = deps.sql()
-    const stored = await getState(sql, spec.id)
-    const lastProbeAt = stored?.lastProbe ? Date.parse(stored.lastProbe.at) : Number.NaN
-    if (Number.isFinite(lastProbeAt)) {
-      const elapsed = deps.now().getTime() - lastProbeAt
-      if (elapsed < PROBE_MIN_INTERVAL_MS) {
-        return json(
-          {
-            error: 'probe_throttled',
-            retry_after_seconds: Math.max(1, Math.ceil((PROBE_MIN_INTERVAL_MS - elapsed) / 1000)),
-          },
-          { status: 429 },
-        )
-      }
+    const claimed = await claimProbe(sql, spec.id, deps.now(), PROBE_MIN_INTERVAL_MS)
+    if (!claimed) {
+      return json(
+        { error: 'probe_throttled', retry_after_seconds: Math.ceil(PROBE_MIN_INTERVAL_MS / 1000) },
+        { status: 429 },
+      )
     }
+    const stored = await getState(sql, spec.id)
     const consent = stored ? stored.consent : 'none'
     const outcome = await verifyIntegration({
       integrationId: spec.id,
