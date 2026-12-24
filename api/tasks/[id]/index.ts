@@ -189,6 +189,14 @@ async function settleUnreadableRun(params: {
       taskId: params.taskId,
       errorMessage: message,
       checkpoint: params.checkpoint,
+      // An auditable record of what was observed and why nothing closed the row.
+      audit: {
+        reason: action.reason,
+        observed: params.command,
+        sandbox: params.sandbox,
+        timeoutExpired: params.timeoutExpired,
+        at: new Date().toISOString(),
+      },
     })
     if (first) {
       await addMessage({ projectId: params.projectId, taskId: params.taskId, role: 'system', text: message })
@@ -379,6 +387,7 @@ const session = await getSessionFromRequest(req)
             taskId,
             errorMessage: STOP_UNCONFIRMED_MESSAGE,
             checkpoint,
+            audit: { reason: 'timeout_expired', observed: 'unknown', sandbox: 'unknown', at: new Date().toISOString() },
           })
           errorMessage = STOP_UNCONFIRMED_MESSAGE
           if (first) {

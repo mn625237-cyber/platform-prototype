@@ -124,6 +124,8 @@ export async function markRunUnconfirmed(params: {
   taskId: string
   errorMessage: string
   checkpoint: unknown
+  /** Why reconciliation held the row; stored with the notice. */
+  audit?: Record<string, unknown>
   /** Injectable for tests; defaults to the real connection. */
   sql?: Sql
 }): Promise<boolean> {
