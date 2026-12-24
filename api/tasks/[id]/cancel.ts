@@ -10,7 +10,7 @@ import {
 } from '../../_lib/task-cancel-flow.js'
 import type { TerminalProof } from '../../_lib/task-transitions.js'
 import { buildCancelFailure, type CancelStage } from '../../_lib/cancel-failure.js'
-import { json, badRequest, unauthorized, notFound, originOk } from '../../_lib/http.js'
+import { json, badRequest, unauthorized, notFound, originOkStrict } from '../../_lib/http.js'
 
 export const config = { runtime: 'nodejs' as const }
 
@@ -45,7 +45,7 @@ function toTerminalProof(proof: CancelProof, claimToken: string): TerminalProof 
  *    keeps the reserve and says why.
  */
 export async function POST(req: Request): Promise<Response> {
-  if (!originOk(req)) return badRequest('Invalid origin')
+  if (!originOkStrict(req)) return badRequest('Invalid origin')
   const session = await getSessionFromRequest(req)
   if (!session) return unauthorized()
 
