@@ -5,9 +5,13 @@ import {
   buildAskpassScript,
   buildCleanupScript,
   buildCloneScript,
+  buildPrivateDirScript,
   clonePaths,
   isSafeRepoFullName,
   looksLikeLeakedCredential,
+  parseCloneOutput,
+  provisionRepository,
+  type ProvisionDeps,
 } from '../api/_lib/git-credential.ts'
 import { redactSecrets, redactValue } from '../api/_lib/redact.ts'
 
@@ -15,6 +19,57 @@ const route = readFileSync(new URL('../api/projects/[id]/provision.ts', import.m
 const TOKEN = 'gho_testtoken0123456789abcdefghij'
 const paths = clonePaths('abc123')
 const secrets = [TOKEN]
+const HEAD = 'a'.repeat(40)
+
+/** A clone that succeeded, as the script reports it. */
+function clonedOutput(overrides: Record<string, string> = {}): string {
+  const fields: Record<string, string> = {
+    clone_rc: '0',
+    work_tree: 'yes',
+    head_ok: 'yes',
+    unborn: 'no',
+    head_commit: HEAD,
+    cloned: 'yes',
+    ...overrides,
+  }
+  return `${Object.entries(fields)
+    .map(([key, value]) => `${key}=${value}`)
+    .join('\n')}\ndetail:\nCloning into '/workspaces/repo'...\n`
+}
+
+type Recorder = { scripts: string[]; writes: Array<{ path: string; content: string; mode: number }> }
+
+/** A sandbox stand-in: no network, deterministic verdicts, full recording. */
+function fakeDeps(config: {
+  dirMode?: string
+  writeResult?: (path: string, mode: number) => { ok: boolean; mode: number | null }
+  clone?: { stdout: string; exitCode: number | null }
+  scrub?: string
+}): { deps: ProvisionDeps; recorded: Recorder } {
+  const recorded: Recorder = { scripts: [], writes: [] }
+  const deps: ProvisionDeps = {
+    writeSecureFile: async (path, content, mode) => {
+      recorded.writes.push({ path, content, mode })
+      return config.writeResult ? config.writeResult(path, mode) : { ok: true, mode }
+    },
+    runShell: async (script) => {
+      recorded.scripts.push(script)
+      if (script.includes('dir_mode=')) return { exitCode: 0, stdout: `dir_mode=${config.dirMode ?? '700'}\n`, stderr: '' }
+      if (script.includes('scrubbed=')) return { exitCode: 0, stdout: config.scrub ?? 'scrubbed=yes\n', stderr: '' }
+      const clone = config.clone ?? { stdout: clonedOutput(), exitCode: 0 }
+      return { stdout: clone.stdout, exitCode: clone.exitCode, stderr: '' }
+    },
+  }
+  return { deps, recorded }
+}
+
+const input = {
+  directory: '/workspaces/repo',
+  repoFullName: 'owner/repo',
+  cleanRemote: 'https://github.com/owner/repo.git',
+  token: TOKEN,
+  paths,
+}
 
 test('the clone command never carries the credential', () => {
   const script = buildCloneScript({
@@ -24,26 +79,46 @@ test('the clone command never carries the credential', () => {
     paths,
   })
   assert.equal(looksLikeLeakedCredential(script), false)
-  // The argv is exactly this script: paths only.
   const argv = ['-c', script]
   assert.equal(argv.some((value) => value.includes(TOKEN)), false)
   assert.equal(argv.some((value) => /x-access-token/i.test(value)), false)
-  assert.match(script, /GIT_ASKPASS="\/tmp\/pb-askpass-abc123\.sh"/)
+  assert.match(script, /GIT_ASKPASS="\/tmp\/pb-creds-abc123\/askpass\.sh"/)
   assert.match(script, /git clone "https:\/\/github\.com\/owner\/repo\.git"/)
   assert.doesNotMatch(script, /@github\.com/)
+})
+
+test('the clone no longer hides its exit status behind a pipeline', () => {
+  const script = buildCloneScript({ ...input })
+  // `git clone … | tail -5` reports tail's status; the exit code must survive.
+  assert.doesNotMatch(script, /git clone[^\n]*\|/)
+  assert.match(script, /git clone "\$\{cleanRemote\}"|git clone "https:\/\/github\.com\/owner\/repo\.git"/)
+  assert.match(script, /clone_rc=\$\?/)
+  // The verdict needs the working tree and a resolvable HEAD, not `.git` alone.
+  assert.match(script, /rev-parse --is-inside-work-tree/)
+  assert.match(script, /rev-parse --verify --quiet HEAD/)
+  assert.match(script, /if \[ "\$cloned" = "no" \]; then\n {2}rm -rf "\/workspaces\/repo"\nfi/)
+  assert.doesNotMatch(script, /\[ ! -d "\$\{directory\}\/\.git" \]/)
+})
+
+test('the credential directory is made private and its mode is read back', () => {
+  const script = buildPrivateDirScript(paths)
+  assert.match(script, /mkdir -m 700 "\/tmp\/pb-creds-abc123"/)
+  assert.match(script, /stat -c %a/)
+  assert.equal(looksLikeLeakedCredential(script), false)
 })
 
 test('the askpass helper holds a path, not a secret', () => {
   const helper = buildAskpassScript(paths.secretPath)
   assert.equal(helper.includes(TOKEN), false)
   assert.equal(looksLikeLeakedCredential(helper), false)
-  assert.match(helper, /cat "\/tmp\/pb-cred-abc123"/)
+  assert.match(helper, /cat "\/tmp\/pb-creds-abc123\/token"/)
   assert.match(helper, /x-access-token/)
 })
 
-test('the cleanup removes the credential and its helper', () => {
+test('the cleanup removes the private directory, the helper and the log', () => {
   const cleanup = buildCleanupScript(paths)
-  assert.match(cleanup, /rm -f "\/tmp\/pb-cred-abc123" "\/tmp\/pb-askpass-abc123\.sh"/)
+  assert.match(cleanup, /rm -rf "\/tmp\/pb-creds-abc123"/)
+  assert.match(cleanup, /rm -f "\/tmp\/pb-clone-abc123\.log"/)
   assert.match(cleanup, /scrubbed=no/)
 })
 
@@ -59,8 +134,10 @@ test('clonePaths refuses an id that is not shell-safe', () => {
   assert.throws(() => clonePaths('../../etc'))
   assert.throws(() => clonePaths('a b'))
   assert.deepEqual(clonePaths('deadbeef'), {
-    secretPath: '/tmp/pb-cred-deadbeef',
-    askpassPath: '/tmp/pb-askpass-deadbeef.sh',
+    directory: '/tmp/pb-creds-deadbeef',
+    secretPath: '/tmp/pb-creds-deadbeef/token',
+    askpassPath: '/tmp/pb-creds-deadbeef/askpass.sh',
+    logPath: '/tmp/pb-clone-deadbeef.log',
   })
 })
 
@@ -87,7 +164,6 @@ test('the redactor removes every shape the leak used', () => {
     assert.doesNotMatch(out, /pa55word|YWJjZGVmZ2hpamtsbW5vcA|sk-live/)
     assert.match(out, /\[redacted\]/)
   }
-  // The scheme survives so the message is still readable.
   assert.equal(
     redactSecrets(`fatal: unable to access 'https://x-access-token:${TOKEN}@github.com/o/r.git'`, secrets),
     "fatal: unable to access 'https://[redacted]@github.com/o/r.git'",
@@ -101,60 +177,174 @@ test('object redaction reaches nested API payloads', () => {
   assert.match(out, /\[redacted\]/)
 })
 
-test('the provision route stores the credential in the sandbox filesystem only', () => {
-  // Nothing token-shaped may be built into a URL or an argv any more.
+test('a proven clone is the only path to "provisioned"', async () => {
+  const { deps, recorded } = fakeDeps({})
+  const outcome = await provisionRepository(deps, input)
+  assert.equal(outcome.kind, 'provisioned')
+  if (outcome.kind !== 'provisioned') return
+  assert.equal(outcome.headCommit, HEAD)
+  // The token travelled through the file channel only, at the wanted modes.
+  assert.deepEqual(
+    recorded.writes.map((w) => [w.path, w.mode]),
+    [
+      [paths.secretPath, 0o600],
+      [paths.askpassPath, 0o700],
+    ],
+  )
+  assert.equal(recorded.writes[0].content, TOKEN)
+  for (const script of recorded.scripts) {
+    assert.equal(script.includes(TOKEN), false, 'no script may carry the token')
+    assert.equal(looksLikeLeakedCredential(script), false)
+  }
+})
+
+test('a clone that keeps `.git` but fails is not a success', () => {
+  // The exact shape the old pipeline produced: a status-masked failure with a
+  // leftover directory. The reported flags are contradictory on purpose.
+  const proof = parseCloneOutput(clonedOutput({ clone_rc: '1', cloned: 'yes' }), 1)
+  assert.equal(proof.cloned, false)
+  assert.equal(proof.reason, 'exit_nonzero')
+  assert.equal(proof.headCommit, null)
+})
+
+test('a partial clone with no valid HEAD is not a success', () => {
+  const noHead = parseCloneOutput(clonedOutput({ head_ok: 'no', head_commit: 'none', cloned: 'yes' }), 0)
+  assert.equal(noHead.cloned, false)
+  assert.equal(noHead.reason, 'no_head')
+  const noTree = parseCloneOutput(clonedOutput({ work_tree: 'no', cloned: 'yes' }), 0)
+  assert.equal(noTree.cloned, false)
+  assert.equal(noTree.reason, 'no_work_tree')
+  // An empty repository is legitimate only when the branch is genuinely unborn.
+  const unborn = parseCloneOutput(clonedOutput({ head_ok: 'no', head_commit: 'none', unborn: 'yes' }), 0)
+  assert.equal(unborn.cloned, true)
+  assert.equal(unborn.headCommit, null)
+})
+
+test('a clone verdict cannot be faked by echoing cloned=yes', () => {
+  const noFields = parseCloneOutput('cloned=yes\n', 0)
+  assert.equal(noFields.cloned, false, 'missing facts are a failure, not a pass')
+  const bogusCommit = parseCloneOutput(clonedOutput({ head_commit: 'HEAD' }), 0)
+  assert.equal(bogusCommit.cloned, false)
+})
+
+test('an unreadable clone transport is not a success', async () => {
+  const { deps } = fakeDeps({ clone: { stdout: '', exitCode: null } })
+  const outcome = await provisionRepository(deps, input)
+  assert.equal(outcome.kind, 'refused')
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.stage, 'clone')
+  assert.equal(outcome.status, 502)
+})
+
+test('a credential directory that is not private stops the clone', async () => {
+  const { deps, recorded } = fakeDeps({ dirMode: '755' })
+  const outcome = await provisionRepository(deps, input)
+  assert.equal(outcome.kind, 'refused')
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.stage, 'permissions')
+  assert.equal(outcome.status, 503)
+  assert.equal(recorded.writes.length, 0, 'nothing is written into a world-readable directory')
+  assert.equal(recorded.scripts.some((s) => s.includes('git clone')), false, 'the clone never runs')
+})
+
+test('a mode the sandbox does not honour stops the clone', async () => {
+  const { deps, recorded } = fakeDeps({ writeResult: () => ({ ok: false, mode: 0o644 }) })
+  const outcome = await provisionRepository(deps, input)
+  assert.equal(outcome.kind, 'refused')
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.stage, 'permissions')
+  assert.match(outcome.message, /0o644/)
+  assert.match(outcome.message, /0o600/)
+  assert.equal(recorded.scripts.some((s) => s.includes('git clone')), false)
+  // The partial credential is scrubbed on the way out.
+  assert.equal(recorded.scripts.some((s) => s.includes('scrubbed=')), true)
+})
+
+test('a helper that cannot be made executable stops the clone', async () => {
+  const { deps } = fakeDeps({
+    writeResult: (_path, mode) => (mode === 0o700 ? { ok: false, mode: 0o644 } : { ok: true, mode }),
+  })
+  const outcome = await provisionRepository(deps, input)
+  assert.equal(outcome.kind, 'refused')
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.stage, 'permissions')
+})
+
+test('an unconfirmed scrub outranks a successful clone', async () => {
+  const { deps } = fakeDeps({ scrub: 'scrubbed=no\n' })
+  const outcome = await provisionRepository(deps, input)
+  assert.equal(outcome.kind, 'refused')
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.stage, 'cleanup')
+  assert.equal(outcome.status, 500)
+  assert.match(outcome.message, /not provisioned/)
+})
+
+test('a scrub that throws is an unconfirmed scrub', async () => {
+  const { deps } = fakeDeps({})
+  const throwing: ProvisionDeps = {
+    writeSecureFile: deps.writeSecureFile,
+    runShell: async (script) => {
+      if (script.includes('scrubbed=')) throw new Error('transport down')
+      return deps.runShell(script)
+    },
+  }
+  const outcome = await provisionRepository(throwing, input)
+  assert.equal(outcome.kind, 'refused')
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.stage, 'cleanup')
+})
+
+test('a failed clone still scrubs the credential', async () => {
+  const { deps, recorded } = fakeDeps({
+    clone: { stdout: clonedOutput({ clone_rc: '128', work_tree: 'no', head_ok: 'no' }), exitCode: 128 },
+  })
+  const outcome = await provisionRepository(deps, input)
+  assert.equal(outcome.kind, 'refused')
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.stage, 'clone')
+  assert.match(outcome.message, /not provisioned/)
+  const scrubRuns = recorded.scripts.filter((s) => s.includes('scrubbed='))
+  assert.equal(scrubRuns.length >= 1, true)
+})
+
+test('the route writes the project row only after a verified outcome', () => {
+  const refusal = route.indexOf("outcome.kind === 'refused'")
+  const insert = route.indexOf('INSERT INTO projects')
+  assert.ok(refusal > 0, 'the refusal branch exists')
+  assert.ok(insert > refusal, 'no project row is written for a refused outcome')
+  assert.match(route, /if \(outcome\.kind === 'refused'\) \{\n\s+return safeFailure\(outcome\.status, outcome\.message, secretList\)/)
+  assert.match(route, /provisionRepository\(/)
+})
+
+test('the route stores the credential in the sandbox filesystem only', () => {
   assert.doesNotMatch(route, /x-access-token/i)
   assert.doesNotMatch(route, /cloneUrl/)
   assert.doesNotMatch(route, /clonePreview/)
   assert.doesNotMatch(route, /serverError\(/)
-  assert.match(route, /sandbox\.fs\.writeFile\(paths\.secretPath, session\.gh_token/)
-  assert.match(route, /args: \['-c', buildCloneScript\(/)
-  assert.match(route, /redactSecrets\(stdout\.trim\(\)\.slice\(-300\), secrets\)/)
-  assert.match(route, /redactSecrets\(e instanceof Error \? e\.message : 'clone failed', secrets\)/)
+  assert.doesNotMatch(route, /fs\.writeFile\(paths\.secretPath, session\.gh_token/)
+  assert.match(route, /writeSecureFile: \(target, content, mode\) => secureWrite\(sandbox, target, content, mode\)/)
+  assert.match(route, /runShell: \(script\) => runShellCapture\(sandbox, script\)/)
   assert.match(route, /function safeFailure\(status: number, message: string, secrets/)
-  assert.match(route, /credentialsScrubbed/)
-})
-
-test('the route fails closed when the safe channel is missing', () => {
-  assert.match(route, /typeof fs\.writeFile !== 'function'/)
-  assert.match(route, /credential transport unavailable/)
-  const guardIndex = route.indexOf("typeof fs.writeFile !== 'function'")
-  const writeIndex = route.indexOf('sandbox.fs.writeFile(paths.secretPath')
-  const runIndex = route.indexOf("args: ['-c', buildCloneScript(")
-  assert.ok(guardIndex > 0 && guardIndex < writeIndex, 'the guard runs before any file write')
-  assert.ok(writeIndex < runIndex, 'the credential is written before the clone runs')
-})
-
-test('the credential is scrubbed in a finally block, before any early return', () => {
-  const finallyIndex = route.indexOf('scrubbed = await scrubCredentials(sandbox, paths)')
-  const earlyReturn = route.indexOf('if (!cloned) {')
-  assert.ok(finallyIndex > 0 && finallyIndex < earlyReturn)
-  assert.match(route, /async function scrubCredentials\(/)
-})
-
-test('the credential channel is closed, not best-effort', () => {
-  // chmod failure must stop the clone: an unreadable-permission secret is a leak.
-  assert.equal(route.includes('chmodQuiet'), false, 'no silent chmod')
-  for (const mode of ['0o600', '0o700']) {
-    assert.match(route, new RegExp(`secureFile\\(sandbox, paths\\.\\w+, ${mode}\\)`))
-  }
-  assert.match(route, /cannot restrict credential file permissions/)
-  assert.match(route, /credential permissions could not be restricted/)
-  assert.match(route, /helper permissions could not be restricted/)
-  // A missing chmod API is a transport failure, not a reason to continue.
-  assert.match(route, /typeof fsApi\.chmod !== 'function'/)
-  assert.match(route, /if \(!fs \|\| typeof fs\.writeFile !== 'function'\)/)
-})
-
-test('an unconfirmed scrub never answers "provisioned"', () => {
-  const scrubCheck = route.indexOf('if (scrubbed !== true)')
-  const insert = route.indexOf('INSERT INTO projects')
-  assert.ok(scrubCheck > 0, 'the scrub verdict is checked')
-  assert.ok(scrubCheck < insert, 'the scrub verdict is checked before the project row is written')
-  assert.match(route, /credential cleanup could not be confirmed/)
-  // The success payload can only claim a scrub that was proven.
   assert.match(route, /credentialsScrubbed: true/)
-  assert.equal(route.includes('credentialsScrubbed: scrubbed'), false)
+})
+
+test('the route fails closed when the safe channel is missing or unverifiable', () => {
+  assert.match(route, /typeof fs\.writeFile !== 'function'/)
+  assert.match(route, /typeof fs\.chmod !== 'function'/)
+  assert.match(route, /typeof fs\.stat !== 'function'/)
+  assert.match(route, /credential transport unavailable/)
+  const guard = route.indexOf("typeof fs.writeFile !== 'function'")
+  const flow = route.indexOf('await provisionRepository(')
+  assert.ok(guard > 0 && guard < flow, 'the guard runs before any write or clone')
+})
+
+test('the credential is created with its mode, not narrowed afterwards', () => {
+  // `writeFiles` takes a mode; the fallback writes and then verifies the result.
+  assert.match(route, /writeFiles\(\[\{ path, content, mode \}\]\)/)
+  assert.match(route, /const observed = stats\.mode & 0o777/)
+  assert.match(route, /return \{ ok: observed === mode, mode: observed \}/)
+  assert.equal(route.includes('chmodQuiet'), false, 'no silent chmod')
 })
 
 test('the route refuses a state-changing call without a matching Origin', () => {

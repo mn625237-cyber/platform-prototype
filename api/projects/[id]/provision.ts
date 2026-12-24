@@ -1,16 +1,10 @@
 import { getSessionFromRequest, reauthRequired } from '../../_lib/auth.js'
 import { isGitHubAuthError, listUserRepos, type RepoSummary } from '../../_lib/github.js'
 import { getSql } from '../../_lib/db.js'
-import { createProjectSandbox } from '../../_lib/sandbox.js'
+import { createProjectSandbox, runShellCapture } from '../../_lib/sandbox.js'
 import { json, badRequest, unauthorized, originOkStrict } from '../../_lib/http.js'
 import { redactSecrets, redactValue } from '../../_lib/redact.js'
-import {
-  buildAskpassScript,
-  buildCleanupScript,
-  buildCloneScript,
-  clonePaths,
-  isSafeRepoFullName,
-} from '../../_lib/git-credential.js'
+import { clonePaths, isSafeRepoFullName, provisionRepository } from '../../_lib/git-credential.js'
 import crypto from 'node:crypto'
 
 /**
@@ -42,33 +36,51 @@ function projectIdToRepoId(id: string): number | null {
 
 type SandboxLike = Awaited<ReturnType<typeof createProjectSandbox>>
 
-/**
- * Permissions are part of the credential channel, not a nicety: a secret readable
- * by every process in the sandbox is a leak we created. Failure is reported so the
- * caller can stop instead of cloning anyway.
- */
-async function secureFile(sandbox: SandboxLike, path: string, mode: number): Promise<boolean> {
-  try {
-    await sandbox.fs.chmod(path, mode)
-    return true
-  } catch {
-    return false
-  }
+type FileSystemLike = {
+  writeFile(path: string, data: string, encoding?: string): Promise<void>
+  chmod(path: string, mode: number): Promise<void>
+  stat(path: string): Promise<{ mode: number }>
 }
 
-/** Removes the credential and its helper, and reports the sandbox's own verdict. */
-async function scrubCredentials(sandbox: SandboxLike, paths: { secretPath: string; askpassPath: string }): Promise<boolean> {
+/**
+ * Writes a file at the requested mode and then reads the mode back.
+ *
+ * `writeFiles` accepts a `mode`, so the credential can be created with its
+ * permissions instead of being created world-readable and narrowed afterwards.
+ * The mode is verified rather than assumed: a channel that ignores it reports a
+ * mismatch and the caller refuses to clone.
+ */
+async function secureWrite(
+  sandbox: SandboxLike,
+  path: string,
+  content: string,
+  mode: number,
+): Promise<{ ok: boolean; mode: number | null }> {
   try {
-    const cleanup = await sandbox.runCommand({ cmd: 'sh', args: ['-c', buildCleanupScript(paths)] })
-    const out = await (cleanup as unknown as { stdout: () => Promise<string> }).stdout()
-    return /scrubbed=yes/.test(out)
+    const batch = sandbox as unknown as {
+      writeFiles?: (files: Array<{ path: string; content: string; mode?: number }>) => Promise<void>
+    }
+    const fs = sandbox.fs as unknown as FileSystemLike
+    if (typeof batch.writeFiles === 'function') {
+      await batch.writeFiles([{ path, content, mode }])
+    } else {
+      await fs.writeFile(path, content, 'utf8')
+    }
+    try {
+      await fs.chmod(path, mode)
+    } catch {
+      // Verification below decides; a chmod failure is not silently accepted.
+    }
+    const stats = await fs.stat(path)
+    const observed = stats.mode & 0o777
+    return { ok: observed === mode, mode: observed }
   } catch {
-    return false
+    return { ok: false, mode: null }
   }
 }
 
 export async function POST(req: Request): Promise<Response> {
-if (!originOkStrict(req)) return badRequest('Invalid origin')
+  if (!originOkStrict(req)) return badRequest('Invalid origin')
   const session = await getSessionFromRequest(req)
   if (!session) return unauthorized()
 
@@ -104,60 +116,39 @@ if (!originOkStrict(req)) return badRequest('Invalid origin')
     const sandboxName = `proj-${repoId}-${crypto.randomBytes(6).toString('hex')}`
     const sandbox = await createProjectSandbox({ name: sandboxName, vcpus: 2 })
 
-    const secrets = [session.gh_token, process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY]
+    const secretList = [session.gh_token, process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY]
     // The credential reaches the sandbox through the filesystem API only, so it is
-    // never an argument, a URL or a stream. When that channel is missing the route
-    // stops rather than fall back to the shape that leaked.
-    const fs = sandbox.fs as { writeFile?: unknown } | undefined
-    if (!fs || typeof fs.writeFile !== 'function') {
+    // never an argument, a URL or a stream. When that channel cannot also restrict
+    // and report permissions the route stops instead of cloning anyway.
+    const fs = sandbox.fs as unknown as Partial<FileSystemLike> | undefined
+    if (!fs || typeof fs.writeFile !== 'function' || typeof fs.chmod !== 'function' || typeof fs.stat !== 'function') {
       return safeFailure(
         503,
-        'credential transport unavailable: refusing to clone with a credential in a command line',
-        secrets,
+        'credential transport unavailable: refusing to clone without verifiable file permissions',
+        secretList,
       )
     }
+
     const cleanRemote = `https://github.com/${repo.full_name}.git`
     const paths = clonePaths(crypto.randomBytes(8).toString('hex'))
-    let cloned = false
-    let cloneDetail = ''
-    let scrubbed: boolean | null = null
-    try {
-      const fsApi = sandbox.fs as { chmod?: unknown }
-      if (typeof fsApi.chmod !== 'function') {
-        return safeFailure(503, 'credential transport unavailable: cannot restrict credential file permissions', secrets)
-      }
-      await sandbox.fs.writeFile(paths.secretPath, session.gh_token, 'utf8')
-      if (!(await secureFile(sandbox, paths.secretPath, 0o600))) {
-        return safeFailure(503, 'credential transport unavailable: credential permissions could not be restricted', secrets)
-      }
-      await sandbox.fs.writeFile(paths.askpassPath, buildAskpassScript(paths.secretPath), 'utf8')
-      if (!(await secureFile(sandbox, paths.askpassPath, 0o700))) {
-        return safeFailure(503, 'credential transport unavailable: helper permissions could not be restricted', secrets)
-      }
-      // argv holds paths only: git reads the credential through GIT_ASKPASS.
-      const cmd = await sandbox.runCommand({
-        cmd: 'sh',
-        args: ['-c', buildCloneScript({ directory, repoFullName: repo.full_name, cleanRemote, paths })],
-      })
-      const stdout = await (cmd as unknown as { stdout: () => Promise<string> }).stdout()
-      cloned = /cloned=yes/.test(stdout)
-      cloneDetail = redactSecrets(stdout.trim().slice(-300), secrets)
-    } catch (e) {
-      cloneDetail = redactSecrets(e instanceof Error ? e.message : 'clone failed', secrets)
-    } finally {
-      scrubbed = await scrubCredentials(sandbox, paths)
-    }
-    // A credential that could not be confirmed gone is a failed provision: the
-    // route must not answer `provisioned` while the secret may still exist.
-    if (scrubbed !== true) {
-      return safeFailure(
-        500,
-        `credential cleanup could not be confirmed; the project is not marked provisioned (${cloneDetail || 'no clone detail'})`,
-        secrets,
-      )
-    }
-    if (!cloned) {
-      return safeFailure(502, `repository clone failed: ${cloneDetail}`, secrets)
+    const outcome = await provisionRepository(
+      {
+        writeSecureFile: (target, content, mode) => secureWrite(sandbox, target, content, mode),
+        runShell: (script) => runShellCapture(sandbox, script),
+      },
+      {
+        directory,
+        repoFullName: repo.full_name,
+        cleanRemote,
+        token: session.gh_token,
+        paths,
+      },
+    )
+
+    // Nothing below the `refused` branch runs for an unproven clone or scrub: the
+    // project row is written only for a result that was actually verified.
+    if (outcome.kind === 'refused') {
+      return safeFailure(outcome.status, outcome.message, secretList)
     }
 
     await sql`
@@ -177,10 +168,13 @@ if (!originOkStrict(req)) return badRequest('Invalid origin')
       directory,
       // A session id only exists after the agent actually runs; nothing is invented here.
       opencodeSessionId: null,
-      // Never the raw stream: a boolean, a scrub verdict and a redacted tail.
-      cloned,
+      // A boolean pair proven by exit code + HEAD resolution + a scrub verdict.
+      cloned: true,
       credentialsScrubbed: true,
-      cloneDetail: cloneDetail.slice(0, 300),
+      // A short commit proves which tree is on disk; an empty repository has none.
+      headCommit: outcome.headCommit,
+      emptyRepository: outcome.unborn,
+      cloneDetail: redactSecrets(outcome.detail, secretList).slice(0, 300),
     })
   } catch (e) {
     return safeFailure(
