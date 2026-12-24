@@ -47,18 +47,39 @@ export function originOk(req: Request): boolean {
 }
 
 /**
- * The same check, closed rather than open: a state-changing request must carry an
- * `Origin` that matches `Host`.
+ * The origin this request was addressed to, as the deployment sees it.
+ * `x-forwarded-proto` is what the platform sets in front of the function; without
+ * it the deployment is assumed to be HTTPS.
+ */
+export function expectedOrigin(req: Request): string | null {
+  const host = req.headers.get('host')
+  if (!host) return null
+  const forwarded = req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
+  const proto = forwarded === 'http' ? 'http' : 'https'
+  try {
+    return new URL(`${proto}://${host}`).origin
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Full-origin comparison for state-changing requests: scheme, host and port.
  *
- * `originOk` lets a missing `Origin` through, which is fine for reads. A browser
- * always sends the header on a non-GET fetch, so for cookie-authenticated writes
- * its absence is either a client that should be fixed or a request that never
- * came from the app.
+ * A missing `Origin` is only accepted for safe methods, `http` on an `https`
+ * deployment is a mismatch even on the same host, and a different port is a
+ * different origin. `originOk` stays permissive for reads.
  */
 export function originOkStrict(req: Request): boolean {
-  if (!req.headers.get('host')) return false
-  if (!req.headers.get('origin')) return SAFE_METHODS.has(req.method.toUpperCase())
-  return originOk(req)
+  const expected = expectedOrigin(req)
+  if (!expected) return false
+  const origin = req.headers.get('origin')
+  if (!origin) return SAFE_METHODS.has(req.method.toUpperCase())
+  try {
+    return new URL(origin).origin === expected
+  } catch {
+    return false
+  }
 }
 
 export async function readJson<T>(req: Request): Promise<T | null> {
