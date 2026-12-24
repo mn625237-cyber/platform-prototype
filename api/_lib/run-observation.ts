@@ -132,9 +132,10 @@ export function reconcileRun(input: {
   if (!input.hasExecReference) return decide('hold', null, null, 'no_exec_reference', 'transport')
 
   if (input.observation === 'exited') {
-    if (input.status === 'cancelling') return decide('finalize', 'cancelled', 'cancel_exited', 'cancelled_exited')
-    // Another process owns this exec; closing here would close the wrong run.
+    // Ownership is checked before any target: an exec that belongs to someone
+    // else must not close this row, not even as `cancelled`.
     if (input.ownership === 'foreign') return decide('hold', null, null, 'foreign_process', 'transport')
+    if (input.status === 'cancelling') return decide('finalize', 'cancelled', 'cancel_exited', 'cancelled_exited')
     return decide('settle', null, 'command_exited', 'command_exited')
   }
 

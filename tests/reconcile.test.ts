@@ -62,6 +62,28 @@ test('a live exec is held silently, and only the deadline may speak', () => {
   assert.equal(expired.reason, 'timeout_expired')
 })
 
+test('cancelling + exited + foreign is a hold, not a cancelled row', () => {
+  // The exact ordering bug: a cancel request plus a readable exit used to
+  // finalize as `cancelled` before ownership was consulted.
+  const foreign = reconcileRun({
+    ...base,
+    status: 'cancelling',
+    observation: 'exited',
+    ownership: 'foreign',
+  })
+  assert.equal(foreign.action, 'hold')
+  assert.equal(foreign.target, null)
+  assert.equal(foreign.proof, null)
+  assert.equal(foreign.reason, 'foreign_process')
+  assert.equal(foreign.notice, 'transport')
+
+  // The same facts with a proven ownership do close the row.
+  const ours = reconcileRun({ ...base, status: 'cancelling', observation: 'exited', ownership: 'ours' })
+  assert.equal(ours.action, 'finalize')
+  assert.equal(ours.target, 'cancelled')
+  assert.equal(ours.proof, 'cancel_exited')
+})
+
 test('an exec whose ownership cannot be proven is never closed', () => {
   for (const observation of ['exited', 'unknown'] as RunObservationKind[]) {
     const decision = reconcileRun({ ...base, status: 'running', observation, ownership: 'foreign' })
@@ -92,6 +114,10 @@ test('reconciliation never restarts a task and never completes one', () => {
             assert.notEqual(decision.target, 'completed' as never)
             assert.ok(['settle', 'finalize', 'hold'].includes(decision.action))
             if (decision.action === 'hold') assert.equal(decision.target, null, 'a hold never changes status')
+            if (ownership === 'foreign' && observation !== 'absent' && observation !== 'sandbox_down') {
+              // Foreign ownership blocks every conclusion drawn from the exec itself.
+              assert.equal(decision.action, 'hold', `${status}/${observation}/foreign`)
+            }
             // Deterministic: the same facts always produce the same decision.
             assert.deepEqual(
               reconcileRun({ status, observation, ownership, timeoutExpired, hasExecReference }),
