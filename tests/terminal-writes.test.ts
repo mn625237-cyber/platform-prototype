@@ -35,7 +35,7 @@ test('the guard never finishes a row that recorded a launch', async () => {
 })
 
 test('the create route cannot turn a cancelled task into failed', () => {
-  const routes = readFileSync('api/tasks/index.ts', 'utf8')
+  const routes = readFileSync('api/_lib/routes/tasks.ts', 'utf8')
   assert.doesNotMatch(
     routes,
     /updateTaskStatus\(\{ taskId, status: 'failed', errorMessage: msg \}\)/,
@@ -53,7 +53,7 @@ test('the create route cannot turn a cancelled task into failed', () => {
 })
 
 test('the poll route never writes failed or completed through updateTaskStatus', () => {
-  const poll = readFileSync('api/tasks/[id]/index.ts', 'utf8')
+  const poll = readFileSync('api/_lib/routes/tasks-id.ts', 'utf8')
   assert.doesNotMatch(poll, /updateTaskStatus\(\{\s*taskId,\s*status: 'failed'/)
   assert.doesNotMatch(poll, /updateTaskStatus\(\{\s*taskId,\s*status: 'completed'/)
   assert.match(poll, /commandExitProofFrom\(cmdStatus, checkpoint\)/)
@@ -62,7 +62,7 @@ test('the poll route never writes failed or completed through updateTaskStatus',
 })
 
 test('the cancel route only finalizes a never-launched task', () => {
-  const cancel = readFileSync('api/tasks/[id]/cancel.ts', 'utf8')
+  const cancel = readFileSync('api/_lib/routes/tasks-id-cancel.ts', 'utf8')
   assert.doesNotMatch(cancel, /resolveCancellation/)
   assert.doesNotMatch(cancel, /status: 'cancelled',\s*expectedStatuses/)
   assert.match(cancel, /proof: \{ kind: 'never_launched' \}/)

@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
-const createRoute = readFileSync('api/tasks/index.ts', 'utf8')
-const pollRoute = readFileSync('api/tasks/[id]/index.ts', 'utf8')
+const createRoute = readFileSync('api/_lib/routes/tasks.ts', 'utf8')
+const pollRoute = readFileSync('api/_lib/routes/tasks-id.ts', 'utf8')
 
 test('the create route takes a baseline for read tasks too', () => {
   assert.doesNotMatch(

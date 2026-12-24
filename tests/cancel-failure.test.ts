@@ -11,7 +11,7 @@ import {
 } from '../api/_lib/cancel-failure.ts'
 import { MAX_STOP_ATTEMPTS, indexDefAllowsCancelling, planCancelStart } from '../api/_lib/task-cancel-flow.ts'
 
-const cancelRoute = readFileSync(new URL('../api/tasks/[id]/cancel.ts', import.meta.url), 'utf8')
+const cancelRoute = readFileSync(new URL('../api/_lib/routes/tasks-id-cancel.ts', import.meta.url), 'utf8')
 
 const facts = (overrides: Record<string, unknown> = {}) => ({
   status: 'running',

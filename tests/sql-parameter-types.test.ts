@@ -103,7 +103,7 @@ test('42P18 is reported as an infrastructure fault, never as a bad request', () 
 })
 
 test('a claim that throws cannot be reported as a success or a signal', () => {
-  const cancelRoute = readFileSync(new URL('../api/tasks/[id]/cancel.ts', import.meta.url), 'utf8')
+  const cancelRoute = readFileSync(new URL('../api/_lib/routes/tasks-id-cancel.ts', import.meta.url), 'utf8')
   const claimCatch = cancelRoute.slice(
     cancelRoute.indexOf('claim = await claimStopAttempt'),
     cancelRoute.indexOf('if (!claim.ok)'),

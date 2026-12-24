@@ -67,9 +67,9 @@ test('a malformed origin or a missing host is refused', () => {
 
 test('every state-changing route checks the origin before doing any work', () => {
   const routes: Array<[string, string, string]> = [
-    ['../api/tasks/index.ts', 'originOkStrict(req)', 'getSql()'],
-    ['../api/tasks/[id]/cancel.ts', 'originOkStrict(req)', 'getTaskForUser('],
-    ['../api/auth/logout.ts', 'originOkStrict(req)', 'buildLogoutCookie('],
+    ['../api/_lib/routes/tasks.ts', 'originOkStrict(req)', 'getSql()'],
+    ['../api/_lib/routes/tasks-id-cancel.ts', 'originOkStrict(req)', 'getTaskForUser('],
+    ['../api/_lib/routes/auth-logout.ts', 'originOkStrict(req)', 'buildLogoutCookie('],
   ]
   for (const [file, guard, work] of routes) {
     const source = readFileSync(new URL(file, import.meta.url), 'utf8')
@@ -87,7 +87,7 @@ test('every state-changing route checks the origin before doing any work', () =>
  * it. The map is verified below, so it cannot drift into hiding a new file.
  */
 const DEFERRED = new Map<string, string>([
-  ['../api/projects/[id]/provision.ts', 'rewritten in #2 with the same guard'],
+  ['../api/_lib/routes/projects-id-provision.ts', 'rewritten in #2 with the same guard'],
 ])
 
 function apiFiles(dir = new URL('../api', import.meta.url).pathname): string[] {

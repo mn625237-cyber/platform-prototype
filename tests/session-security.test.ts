@@ -198,9 +198,9 @@ test('each session carries a unique jti', async () => {
 
 test('every auth route is wired to the encrypted session', () => {
   const read = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8')
-  const callback = read('../api/auth/callback.ts')
-  const me = read('../api/auth/me.ts')
-  const logout = read('../api/auth/logout.ts')
+  const callback = read('../api/_lib/routes/auth-callback.ts')
+  const me = read('../api/_lib/routes/auth-me.ts')
+  const logout = read('../api/_lib/routes/auth-logout.ts')
 
   assert.match(callback, /signSession\(/, 'login issues the session')
   assert.match(callback, /buildSessionCookie\(/)

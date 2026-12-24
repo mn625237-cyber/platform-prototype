@@ -9,8 +9,8 @@ import {
   settledConflictBody,
 } from '../api/_lib/task-response.ts'
 
-const pollRoute = readFileSync('api/tasks/[id]/index.ts', 'utf8')
-const createRoute = readFileSync('api/tasks/index.ts', 'utf8')
+const pollRoute = readFileSync('api/_lib/routes/tasks-id.ts', 'utf8')
+const createRoute = readFileSync('api/_lib/routes/tasks.ts', 'utf8')
 
 test('a won transition may claim its target status', () => {
   for (const target of ['completed', 'failed', 'cancelled']) {

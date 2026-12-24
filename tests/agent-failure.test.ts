@@ -6,7 +6,7 @@ import { classifyAgentResult } from '../api/_lib/agent-result.ts'
 import { redactSecrets } from '../api/_lib/redact.ts'
 import { runExitProof } from '../api/_lib/run-exit.ts'
 
-const poll = readFileSync(new URL('../api/tasks/[id]/index.ts', import.meta.url), 'utf8')
+const poll = readFileSync(new URL('../api/_lib/routes/tasks-id.ts', import.meta.url), 'utf8')
 const SECRET = 'or-v1-9f8e7d6c5b4a39281706'
 const redact = (text: string) => redactSecrets(text, [SECRET])
 

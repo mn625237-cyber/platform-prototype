@@ -15,7 +15,7 @@ import {
 } from '../api/_lib/git-credential.ts'
 import { redactSecrets, redactValue } from '../api/_lib/redact.ts'
 
-const route = readFileSync(new URL('../api/projects/[id]/provision.ts', import.meta.url), 'utf8')
+const route = readFileSync(new URL('../api/_lib/routes/projects-id-provision.ts', import.meta.url), 'utf8')
 const channel = readFileSync(new URL('../api/_lib/sandbox-files.ts', import.meta.url), 'utf8')
 const TOKEN = 'gho_testtoken0123456789abcdefghij'
 const paths = clonePaths('abc123')
@@ -487,7 +487,7 @@ test('the credential is created with its mode, not narrowed afterwards', () => {
 })
 
 test('the route refuses a state-changing call without a matching Origin', () => {
-  assert.match(route, /import \{[^}]*originOkStrict[^}]*\} from '..\/..\/_lib\/http.js'/)
+  assert.match(route, /import \{[^}]*originOkStrict[^}]*\} from '\.\.\/http\.js'/)
   assert.match(route, /if \(!originOkStrict\(req\)\) return badRequest\('Invalid origin'\)/)
   assert.ok(
     route.indexOf('originOkStrict(req)') < route.indexOf('createProjectSandbox('),
