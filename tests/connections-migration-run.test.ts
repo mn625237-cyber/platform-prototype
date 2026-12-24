@@ -280,77 +280,105 @@ test('re-applying with a live state present changes nothing else', async () => {
   assert.deepEqual(await snapshot(), before)
 })
 
-// The file is split exactly where the binding columns exist, so that rows missing
-// one half can be modelled. The statements, their order and their text are the
-// migration's own; only fixture inserts are interleaved.
-const SPLIT_AT = '-- Close only the states that predate the binding'
-const HARDENING_BEFORE_CLOSE = HARDENING.slice(0, HARDENING.indexOf(SPLIT_AT))
-const HARDENING_REST = HARDENING.slice(HARDENING.indexOf(SPLIT_AT))
+const LIVE_CONSTRAINT = 'oauth_states_live_binding_check'
 
-test('legacy states of every shape are closed, a consumed one is untouched, and a live one is not burned', async () => {
-  const db = await freshDatabase()
-  await seedLegacy(db)
-
-  await db.exec(HARDENING_BEFORE_CLOSE) // adds the binding columns, nothing else matters here
-  await db.exec(`
+/** 006 creates the binding columns, so a partial row can only be modelled after it ran. */
+function oauthState(values: {
+  state: string
+  sealed?: string | null
+  binding?: string | null
+  consumedAt?: string | null
+}): string {
+  const sealed = values.sealed === undefined ? null : values.sealed
+  const binding = values.binding === undefined ? null : values.binding
+  const consumed = values.consumedAt ? `'${values.consumedAt}'` : 'NULL'
+  return `
     INSERT INTO oauth_states (state, integration_id, user_id, redirect_uri, expires_at,
-                              code_verifier, code_verifier_sealed, session_binding)
-      VALUES
-        ('legacy-no-sealed',  'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
-         now() + interval '10 minutes', 'clear-text', NULL, 'binding-only'),
-        ('legacy-no-binding', 'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
-         now() + interval '10 minutes', 'clear-text', 'sealed-only', NULL),
-        ('legacy-empty-sealed', 'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
-         now() + interval '10 minutes', 'clear-text', '', 'binding-only'),
-        ('legacy-empty-binding', 'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
-         now() + interval '10 minutes', 'clear-text', 'sealed-only', '   '),
-        ('legacy-consumed', 'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
-         now() + interval '10 minutes', 'clear-text', NULL, NULL);
-    UPDATE oauth_states SET consumed_at = '2026-01-15T10:00:00Z' WHERE state = 'legacy-consumed';
-  `)
+                              code_verifier_sealed, session_binding, consumed_at)
+    VALUES ('${values.state}', 'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
+            now() + interval '10 minutes', ${sealed === null ? 'NULL' : `'${sealed}'`},
+            ${binding === null ? 'NULL' : `'${binding}'`}, ${consumed});`
+}
 
+test('006 closes the legacy states, then re-running it closes stray partial rows and spares a live one', async () => {
+  const db = await freshDatabase() // 005 only: the columns 006 adds do not exist yet
+
+  // (1) Before 006: only what 005 could hold — a legacy row, and one already consumed.
+  await seedLegacy(db)
+  await db.exec(`
+    INSERT INTO oauth_states (state, integration_id, user_id, redirect_uri, expires_at, code_verifier, consumed_at)
+    VALUES ('legacy-consumed', 'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
+            now() + interval '10 minutes', 'clear-text', '2026-01-15T10:00:00Z')
+  `)
   const consumedBefore = (await db.query<Row>(
     `SELECT consumed_at FROM oauth_states WHERE state = 'legacy-consumed'`,
   )).rows[0].consumed_at
 
-  await db.exec(HARDENING_REST) // the real close statement, twice to prove it settles
-  await db.exec(HARDENING_REST)
-
-  const rows = (await db.query<Row>(
-    `SELECT state, consumed_at, code_verifier_sealed, session_binding FROM oauth_states ORDER BY state`,
-  )).rows
-  const byState = new Map(rows.map((row) => [String(row.state), row]))
-  for (const state of [
-    'state-legacy',
-    'legacy-no-sealed',
-    'legacy-no-binding',
-    'legacy-empty-sealed',
-    'legacy-empty-binding',
-  ]) {
-    assert.ok(byState.get(state)?.consumed_at, `${state} must be closed: it cannot be redeemed`)
-  }
+  // (2) First application.
+  await db.exec(HARDENING)
+  assert.ok(
+    (await db.query<Row>(`SELECT consumed_at FROM oauth_states WHERE state = 'state-legacy'`)).rows[0].consumed_at,
+    'the legacy flow is closed by the first application',
+  )
   assert.deepEqual(
-    byState.get('legacy-consumed')?.consumed_at,
+    (await db.query<Row>(`SELECT consumed_at FROM oauth_states WHERE state = 'legacy-consumed'`)).rows[0].consumed_at,
     consumedBefore,
-    'a row that was already consumed keeps its original timestamp',
+    'a row consumed before the migration keeps its original timestamp',
   )
 
-  // The new code starts its own flow after the migration.
-  await db.query(
-    `INSERT INTO oauth_states (state, integration_id, user_id, redirect_uri, expires_at,
-                               code_verifier_sealed, session_binding)
-     VALUES ('state-live', 'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
-             now() + interval '10 minutes', 'v2.iv.tag.cipher', 'session-fingerprint')`,
+  // (3) After 006: a complete flow the new code starts, plus the partial shapes.
+  await db.exec(
+    oauthState({ state: 'state-live', sealed: 'v2.iv.tag.cipher', binding: 'session-fingerprint' }),
   )
+
+  // The file forbids a live row without both halves, so those rows cannot be created at all.
+  for (const partial of [
+    oauthState({ state: 'stray-no-sealed', binding: 'session-fingerprint' }),
+    oauthState({ state: 'stray-no-binding', sealed: 'v2.iv.tag.cipher' }),
+    oauthState({ state: 'stray-empty-sealed', sealed: '', binding: 'session-fingerprint' }),
+    oauthState({ state: 'stray-blank-binding', sealed: 'v2.iv.tag.cipher', binding: '   ' }),
+  ]) {
+    await assert.rejects(db.exec(partial), /oauth_states_live_binding_check|violates check constraint/)
+  }
+
+  // To prove the close statement also handles them, they are inserted the only way a
+  // broken writer could have left them: with the constraint momentarily out of the way.
+  await db.exec(`ALTER TABLE oauth_states DROP CONSTRAINT IF EXISTS ${LIVE_CONSTRAINT};`)
+  await db.exec(
+    [
+      oauthState({ state: 'stray-no-sealed', binding: 'session-fingerprint' }),
+      oauthState({ state: 'stray-no-binding', sealed: 'v2.iv.tag.cipher' }),
+      oauthState({ state: 'stray-empty-sealed', sealed: '', binding: 'session-fingerprint' }),
+      oauthState({ state: 'stray-blank-binding', sealed: 'v2.iv.tag.cipher', binding: '   ' }),
+      oauthState({ state: 'stray-consumed', consumedAt: '2026-01-16T08:00:00Z' }),
+    ].join('\n'),
+  )
+
+  // (4) Second application: closes the strays, re-creates the constraint, spares the live row.
   await db.exec(HARDENING)
 
+  const after = (await db.query<Row>(
+    `SELECT state, consumed_at, code_verifier_sealed, session_binding FROM oauth_states ORDER BY state`,
+  )).rows
+  const byState = new Map(after.map((row) => [String(row.state), row]))
+  for (const stray of ['stray-no-sealed', 'stray-no-binding', 'stray-empty-sealed', 'stray-blank-binding']) {
+    assert.ok(byState.get(stray)?.consumed_at, `${stray} is closed by the re-run: it can never be redeemed`)
+  }
   assert.equal(
-    (await db.query<Row>(`SELECT consumed_at FROM oauth_states WHERE state = 'state-live'`)).rows[0].consumed_at,
-    null,
-    're-applying the migration must not consume a live flow',
+    new Date(String(byState.get('stray-consumed')?.consumed_at)).toISOString(),
+    '2026-01-16T08:00:00.000Z',
+    'a consumed stray keeps its timestamp',
+  )
+  assert.equal(byState.get('state-live')?.consumed_at, null, 'the live flow is not burned by the re-run')
+  assert.equal(
+    (await db.query<Row>(
+      `SELECT count(*)::int AS n FROM pg_constraint WHERE conname = '${LIVE_CONSTRAINT}'`,
+    )).rows[0].n,
+    1,
+    'the re-run rebuilt the constraint, so no live partial row can exist again',
   )
 
-  // Exactly one redemption, in the shape the application uses.
+  // (5) The live row is redeemable exactly once, in the shape the application uses.
   const redeem = () =>
     db.query<Row>(
       `UPDATE oauth_states SET consumed_at = now()
@@ -358,13 +386,15 @@ test('legacy states of every shape are closed, a consumed one is untouched, and 
          AND session_binding = 'session-fingerprint' AND consumed_at IS NULL AND expires_at > now()
        RETURNING state`,
     )
-  assert.equal((await redeem()).rows.length, 1, 'the live state is redeemable once')
+  assert.equal((await redeem()).rows.length, 1, 'the live state is redeemable')
   assert.equal((await redeem()).rows.length, 0, 'and only once')
 
-  // A third application must change nothing at all.
+  // (6) Third application: every relevant column, row for row, is unchanged.
   const snapshot = async () =>
     (await db.query<Row>(
-      `SELECT state, consumed_at, code_verifier_sealed, session_binding FROM oauth_states ORDER BY state`,
+      `SELECT state, consumed_at, code_verifier_sealed, session_binding, expires_at, redirect_uri,
+              user_id, integration_id
+       FROM oauth_states ORDER BY state`,
     )).rows
   const before = await snapshot()
   await db.exec(HARDENING)
