@@ -30,9 +30,12 @@ export type CallView = {
   tool: string
   scope: string
   risk: ScopeRisk
-  status: 'pending' | 'executed' | 'rejected' | 'failed' | 'refused'
+  status: 'pending' | 'executing' | 'executed' | 'rejected' | 'failed' | 'refused' | 'expired'
   actor: string
   createdAt: string
+  /** The operation a decision approves: it is sent back with the decision. */
+  fingerprint: string
+  expiresAt: string | null
   decidedBy: string | null
   error: string | null
 }
@@ -60,10 +63,12 @@ export const RISK_COPY: Record<ScopeRisk, string> = {
 
 export const CALL_COPY: Record<CallView['status'], { label: string; tone: StatusTone }> = {
   pending: { label: 'ينتظر قرارك', tone: 'wait' },
+  executing: { label: 'قيد التنفيذ', tone: 'wait' },
   executed: { label: 'نُفّذت', tone: 'ok' },
   rejected: { label: 'رُفضت', tone: 'idle' },
   failed: { label: 'فشلت', tone: 'bad' },
   refused: { label: 'مُنعت', tone: 'bad' },
+  expired: { label: 'انتهت مهلتها', tone: 'idle' },
 }
 
 const PROVIDERS: Record<string, { name: string; auth: 'oauth' | 'token'; credentialLabel: string; help: string }> = {
@@ -105,6 +110,11 @@ export function splitScopes(
 }
 
 /** Writes are only offered when the connection is alive; nothing else is a button. */
+/** A decision is a decision on one operation: both fields come from the same row. */
+export function decisionPayload(call: CallView, decision: 'approve' | 'reject') {
+  return { decision, fingerprint: call.fingerprint }
+}
+
 export function mayRunTools(connection: ConnectionView): boolean {
   return connection.status === 'connected' && connection.grantedScopes.length > 0
 }
@@ -150,4 +160,7 @@ export const CONNECT_RESULT_COPY: Record<string, string> = {
   token_endpoint_rejected: 'رفض المزوّد تبادل الرمز.',
   credential_rejected: 'رفض المزوّد البيانات.',
   probe_failed: 'تعذر التحقق من الاتصال.',
+  state_session_mismatch: 'المحاولة بدأت من جلسة أخرى. ابدأ من جديد.',
+  verifier_unavailable: 'تعذر فتح بيانات المحاولة. راجع مفتاح التشفير.',
+  session_unbound: 'تعذر ربط المحاولة بجلستك. أعد تسجيل الدخول.',
 }

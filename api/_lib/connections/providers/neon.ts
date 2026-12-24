@@ -168,6 +168,12 @@ export async function runNeonTool(
         const rows = await ctx.query(credential.dsn, sqlText, limit)
         return { ok: true, data: rows }
       }
+      case 'neon.connection.probe': {
+        const probe = await probeNeon(ctx)
+        if (probe.ok) return { ok: true, data: { provider: 'neon', account: probe.account, scope: 'identity:read' } }
+        const rejected = probe.status === 401 || probe.status === 403
+        return { ok: false, error: rejected ? 'unauthorized' : 'provider_rejected', status: probe.status }
+      }
       default:
         return { ok: false, error: 'unknown_tool', status: null }
     }

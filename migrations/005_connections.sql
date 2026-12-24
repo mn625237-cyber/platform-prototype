@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS connections (
     CHECK (status IN ('disconnected', 'needs_authorization', 'connected', 'expired', 'error')),
   auth_kind TEXT NOT NULL CHECK (auth_kind IN ('oauth', 'token')),
   granted_scopes TEXT[] NOT NULL DEFAULT '{}',
-  approval_policy TEXT NOT NULL DEFAULT 'auto_read'
+  approval_policy TEXT NOT NULL DEFAULT 'deny_writes'
     CHECK (approval_policy IN ('auto_read', 'always_ask', 'deny_writes')),
   account_label TEXT,
   last_error TEXT,

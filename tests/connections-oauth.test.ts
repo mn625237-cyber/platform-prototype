@@ -5,12 +5,17 @@ import {
   buildAuthorizeUrl,
   exchangeCode,
   oauthConfig,
+  openVerifier,
   pkcePair,
   randomState,
+  sealVerifier,
   sqlStateStore,
   type OAuthConfig,
 } from '../api/_lib/connections/oauth.ts'
+import { sessionFingerprint } from '../api/_lib/connections/session-binding.ts'
 import { MemoryConnections } from './helpers/memory-connections-store.ts'
+
+const ENV = { CONNECTIONS_ENC_KEY: 'k'.repeat(40) }
 
 const CONFIG: OAuthConfig = {
   integrationId: 'vercel',
@@ -57,44 +62,59 @@ test('the authorize url carries state, pkce and the exact redirect', () => {
   assert.ok(!url.toString().includes('secret-xyz'), 'the client secret never rides the browser url')
 })
 
-test('a state is consumed exactly once, and never after it expires', async () => {
+test('a state is consumed once, by its owner, from the session that started it', async () => {
   const store = new MemoryConnections()
+  const binding = sessionFingerprint({ userId: 'user-1', cookieValue: 'cookie-a', env: ENV }) as string
+  const otherSession = sessionFingerprint({ userId: 'user-1', cookieValue: 'cookie-b', env: ENV }) as string
+  assert.notEqual(binding, otherSession, 'a second login of the same user is a different session')
+
   const pending = {
     state: randomState(),
     integrationId: 'vercel' as const,
     userId: 'user-1',
     projectId: null,
-    codeVerifier: 'v'.repeat(43),
+    sealedVerifier: sealVerifier('v'.repeat(43), ENV, 'user-1', 'x') as string,
+    sessionBinding: binding,
     redirectUri: 'https://app.test/api/oauth/vercel/callback',
     expiresAt: '2026-02-01T00:10:00.000Z',
   }
   await store.insert(pending, NOW)
-  const first = await store.consume(pending.state, 'user-1', NOW)
+  assert.equal(await store.consume(pending.state, 'user-1', otherSession, NOW), null, 'another session cannot redeem it')
+  assert.equal(await store.consume(pending.state, 'user-2', binding, NOW), null, 'another user cannot redeem it')
+  const first = await store.consume(pending.state, 'user-1', binding, NOW)
   assert.equal(first?.userId, 'user-1')
-  const replay = await store.consume(pending.state, 'user-1', NOW)
-  assert.equal(replay, null, 'a replayed state finds nothing to consume')
+  assert.equal(await store.consume(pending.state, 'user-1', binding, NOW), null, 'a replay finds nothing')
 
   const expired = { ...pending, state: randomState(), expiresAt: '2026-02-01T00:00:00.000Z' }
   await store.insert(expired, NOW)
-  assert.equal(await store.consume(expired.state, 'user-1', NOW), null)
-  const stranger = await store.consume(pending.state, 'user-2', NOW)
-  assert.equal(stranger, null, 'a stranger cannot consume, and cannot burn, a state')
+  assert.equal(await store.consume(expired.state, 'user-1', binding, NOW), null)
 })
 
-test('the sql state store consumes atomically through one guarded update', async () => {
+test('the verifier is sealed for its own row, and opens only there', () => {
+  const verifier = 'v'.repeat(43)
+  const sealed = sealVerifier(verifier, ENV, 'user-1', 'state-1')
+  assert.ok(sealed)
+  assert.ok(!sealed.includes(verifier), 'the verifier is not stored in the clear')
+  assert.equal(openVerifier(sealed, ENV, 'user-1', 'state-1'), verifier)
+  assert.equal(openVerifier(sealed, ENV, 'user-2', 'state-1'), null, 'another user cannot open it')
+  assert.equal(openVerifier(sealed, ENV, 'user-1', 'state-2'), null, 'another state cannot open it')
+  assert.equal(sealVerifier(verifier, {}, 'user-1', 'state-1'), null, 'no key means no flow')
+})
+
+test('the sql state store consumes atomically, guarded by owner, session and expiry', async () => {
   const seen: string[] = []
   const sql = (async (strings: TemplateStringsArray) => {
     const text = strings.join('<>')
     seen.push(text)
-    return text.includes('UPDATE oauth_states') ? [] : []
+    return []
   }) as unknown as Parameters<typeof sqlStateStore>[0]
   const store = sqlStateStore(sql)
-  const result = await store.consume('state-1', 'user-1', NOW)
-  assert.equal(result, null)
+  assert.equal(await store.consume('state-1', 'user-1', 'binding-1', NOW), null)
   const update = seen.find((text) => text.includes('UPDATE oauth_states'))
   assert.ok(update)
   assert.match(update, /consumed_at IS NULL/)
   assert.match(update, /user_id = /)
+  assert.match(update, /session_binding = /)
   assert.match(update, /expires_at > /)
 })
 

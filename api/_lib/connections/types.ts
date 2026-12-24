@@ -38,6 +38,7 @@ export type NewConnection = {
   readonly authKind: AuthKind
   readonly grantedScopes: readonly string[]
   readonly accountLabel: string | null
+  readonly approvalPolicy: ApprovalPolicy
   readonly status: ConnectionStatus
   readonly now: string
 }
@@ -52,11 +53,13 @@ export type ConnectionPatch = {
   readonly lastProbeAt?: string | null
 }
 
-export type CallStatus = 'pending' | 'executed' | 'rejected' | 'failed' | 'refused'
+export type CallStatus = 'pending' | 'executing' | 'executed' | 'rejected' | 'failed' | 'refused' | 'expired'
 
 export type ToolCall = {
   readonly id: string
-  readonly connectionId: string
+  /** Null once the connection was disconnected: the audit row outlives the connection. */
+  readonly connectionId: string | null
+  readonly integrationId: string
   readonly userId: string
   readonly projectId: string | null
   readonly tool: string
@@ -67,14 +70,19 @@ export type ToolCall = {
   readonly args: unknown
   readonly result: unknown
   readonly error: string | null
+  /** Binds the approval to this exact operation. */
+  readonly fingerprint: string
+  readonly idempotencyKey: string | null
   readonly decidedBy: string | null
   readonly createdAt: string
+  readonly expiresAt: string | null
   readonly decidedAt: string | null
   readonly executedAt: string | null
 }
 
 export type NewCall = {
   readonly connectionId: string
+  readonly integrationId: string
   readonly userId: string
   readonly projectId: string | null
   readonly tool: string
@@ -83,6 +91,10 @@ export type NewCall = {
   readonly status: CallStatus
   readonly actor: string
   readonly args: unknown
+  readonly fingerprint: string
+  readonly idempotencyKey: string | null
+  /** Only a pending call carries one: after it, the approval is dead. */
+  readonly expiresAt: string | null
   readonly now: string
 }
 
@@ -97,9 +109,24 @@ export interface ConnectionsStore {
   saveCredential(id: string, userId: string, envelope: string, keyVersion: number): Promise<boolean>
   credentialEnvelope(id: string, userId: string): Promise<{ envelope: string; keyVersion: number } | null>
   claimProbe(id: string, userId: string, now: Date, minIntervalMs: number): Promise<boolean>
-  insertCall(input: NewCall): Promise<ToolCall>
+  /** `reused` means an idempotency key replay: the caller must not run again. */
+  insertCall(input: NewCall): Promise<{ call: ToolCall; reused: boolean }>
   getCall(id: string, userId: string): Promise<ToolCall | null>
-  decideCall(id: string, userId: string, status: 'pending' | 'rejected', approver: string, now: string): Promise<ToolCall | null>
+  findCallByIdempotency(userId: string, key: string): Promise<ToolCall | null>
+  /**
+   * One atomic transition, guarded by status, fingerprint and expiry:
+   * `approve` claims pending -> executing, `reject` closes pending -> rejected.
+   * A second attempt finds nothing, which is what makes a decision single use.
+   */
+  decideCall(
+    id: string,
+    userId: string,
+    decision: 'approve' | 'reject',
+    approver: string,
+    now: string,
+    fingerprint: string,
+  ): Promise<ToolCall | null>
+  expireCall(id: string, userId: string, now: string): Promise<ToolCall | null>
   finishCall(id: string, status: CallStatus, result: unknown, error: string | null, now: string): Promise<ToolCall | null>
   listCalls(userId: string, projectId: string | null, limit: number): Promise<ToolCall[]>
 }

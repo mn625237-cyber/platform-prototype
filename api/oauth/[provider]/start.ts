@@ -1,8 +1,17 @@
-import { getSessionFromRequest } from '../../_lib/auth.js'
+import { SESSION_COOKIE, getSessionFromRequest } from '../../_lib/auth.js'
 import { badRequest, json, originOkStrict, serverError, unauthorized } from '../../_lib/http.js'
 import { safeMessage } from '../../_lib/redact.js'
 import { findSpec, type IntegrationId } from '../../_lib/integrations/catalog.js'
-import { buildAuthorizeUrl, oauthConfig, pkcePair, randomState, sqlStateStore, STATE_TTL_SECONDS } from '../../_lib/connections/oauth.js'
+import {
+  buildAuthorizeUrl,
+  oauthConfig,
+  pkcePair,
+  randomState,
+  sealVerifier,
+  sqlStateStore,
+  STATE_TTL_SECONDS,
+} from '../../_lib/connections/oauth.js'
+import { sessionCookieValue, sessionFingerprint } from '../../_lib/connections/session-binding.js'
 import { appOrigin, liveConnectionDeps, pathParam, requireUser, type ConnectionRouteDeps } from '../../_lib/connections/route-helpers.js'
 
 export const config = { runtime: 'nodejs' as const }
@@ -38,10 +47,24 @@ export async function handleOAuthStart(req: Request, deps: ConnectionRouteDeps):
       )
     }
 
+    const binding = sessionFingerprint({
+      userId: user.userId,
+      cookieValue: sessionCookieValue(req, SESSION_COOKIE),
+      env: deps.env,
+    })
+    if (!binding) {
+      return json(
+        { error: 'encryption_not_configured', note: 'The verifier is sealed with CONNECTIONS_ENC_KEY.' },
+        { status: 503 },
+      )
+    }
+
     const origin = appOrigin(deps, req)
     const redirectUri = `${origin}/api/oauth/${spec.id}/callback`
     const state = randomState()
     const pkce = pkcePair()
+    const sealedVerifier = sealVerifier(pkce.verifier, deps.env, user.userId, state)
+    if (!sealedVerifier) return json({ error: 'encryption_not_configured' }, { status: 503 })
     const now = deps.now()
     await sqlStateStore(sql).insert(
       {
@@ -49,7 +72,8 @@ export async function handleOAuthStart(req: Request, deps: ConnectionRouteDeps):
         integrationId: spec.id,
         userId: user.userId,
         projectId: null,
-        codeVerifier: pkce.verifier,
+        sealedVerifier,
+        sessionBinding: binding,
         redirectUri,
         expiresAt: new Date(now.getTime() + STATE_TTL_SECONDS * 1000).toISOString(),
       },

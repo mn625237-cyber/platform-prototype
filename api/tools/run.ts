@@ -50,14 +50,20 @@ export async function handleToolRun(req: Request, deps: ConnectionRouteDeps): Pr
       // The screen asks; a conversation would say 'agent'. Same gate either way.
       actor: body.actor === 'agent' ? 'agent' : 'user',
       projectId: connection.projectId,
+      idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey.slice(0, 128) : null,
     })
     if (outcome.kind === 'executed') {
-      return json({ status: 'executed', call: outcome.call, data: outcome.data })
+      return json({ status: 'executed', call: outcome.call, data: outcome.data, replay: outcome.replay ?? false })
     }
     if (outcome.kind === 'pending') {
-      return json({ status: 'pending_approval', call: outcome.call }, { status: 202 })
+      return json({ status: 'pending_approval', call: outcome.call, replay: outcome.replay ?? false }, { status: 202 })
     }
-    const status = outcome.reason === 'unknown_connection' ? 404 : outcome.reason === 'policy_blocks_writes' ? 403 : 409
+    const status =
+      outcome.reason === 'unknown_connection'
+        ? 404
+        : outcome.reason === 'policy_blocks_writes' || outcome.reason === 'write_tools_disabled'
+          ? 403
+          : 409
     return json({ status: 'refused', reason: outcome.reason, call: outcome.call }, { status })
   } catch (e) {
     return serverError(safeMessage(e, 'Failed to run the tool'))

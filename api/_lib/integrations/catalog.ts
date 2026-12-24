@@ -58,6 +58,7 @@ const VERCEL: IntegrationSpec = {
   docsUrl: 'https://vercel.com/docs/mcp/vercel-mcp',
   credentialEnv: 'VERCEL_READ_TOKEN',
   scopes: [
+    { id: 'identity:read', risk: 'read', label: 'قراءة هوية الحساب' },
     { id: 'deployments:read', risk: 'read', label: 'قراءة عمليات النشر' },
     { id: 'previews:read', risk: 'read', label: 'قراءة المعاينات' },
     { id: 'build-logs:read', risk: 'read', label: 'قراءة سجلات البناء' },
@@ -78,6 +79,7 @@ const NEON: IntegrationSpec = {
   docsUrl: 'https://neon.com/docs/ai/neon-mcp-server',
   credentialEnv: 'NEON_READONLY_URL',
   scopes: [
+    { id: 'identity:read', risk: 'read', label: 'قراءة هوية الحساب' },
     { id: 'schema:read', risk: 'read', label: 'قراءة المخطط' },
     { id: 'diagnostics:read', risk: 'read', label: 'قراءة التشخيص' },
     { id: 'sql:read', risk: 'read', label: 'تنفيذ استعلام قراءة فقط' },

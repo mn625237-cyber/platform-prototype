@@ -9,6 +9,7 @@ import {
   RISK_COPY,
   STATUS_COPY,
   accountLine,
+  decisionPayload,
   mayTest,
   pendingCalls,
   providerCopy,
@@ -174,7 +175,11 @@ export function ConnectionsScreen() {
   }
 
   async function decide(call: CallView, decision: 'approve' | 'reject') {
-    const response = await send(`/api/tools/calls/${call.id}/decide`, 'POST', { decision })
+    if (!call.fingerprint) {
+      setNotice('لا يمكن اتخاذ القرار: بصمة العملية غير متاحة. حدّث القائمة أولًا.')
+      return
+    }
+    const response = await send(`/api/tools/calls/${call.id}/decide`, 'POST', decisionPayload(call, decision))
     if (!response) return
     setNotice(decision === 'approve' ? 'نُفِّذت العملية بعد موافقتك.' : 'رُفضت العملية، ولم يُرسل شيء إلى المزوّد.')
     await load()

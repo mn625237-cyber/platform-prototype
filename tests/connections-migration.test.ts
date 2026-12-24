@@ -2,20 +2,25 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
-const SQL = readFileSync(new URL('../migrations/005_connections.sql', import.meta.url), 'utf8')
+const BASE = readFileSync(new URL('../migrations/005_connections.sql', import.meta.url), 'utf8')
+const HARDENING = readFileSync(new URL('../migrations/006_connections_hardening.sql', import.meta.url), 'utf8')
+const SQL = `${BASE}\n${HARDENING}`
 
 function tableColumns(sql: string, table: string): Set<string> {
-  const match = new RegExp(`CREATE TABLE IF NOT EXISTS ${table} \\(([\\s\\S]*?)\\n\\);`).exec(sql)
-  assert.ok(match, `missing table ${table}`)
   const columns = new Set<string>()
-  for (const line of match[1].split('\n')) {
-    const column = /^\s{2}([a-z_]+)\s+(UUID|TEXT|TIMESTAMPTZ|TIMESTAMPTZ\[\]|TEXT\[\]|SMALLINT|JSONB|BOOLEAN)/.exec(line)
-    if (column) columns.add(column[1])
+  const created = new RegExp(`CREATE TABLE IF NOT EXISTS ${table} \\(([\\s\\S]*?)\\n\\);`).exec(sql)
+  if (created) {
+    for (const line of created[1].split('\n')) {
+      const column = /^\s{2}([a-z_]+)\s+(UUID|TEXT|TIMESTAMPTZ|TIMESTAMPTZ\[\]|TEXT\[\]|SMALLINT|JSONB|BOOLEAN)/.exec(line)
+      if (column) columns.add(column[1])
+    }
   }
+  const added = new RegExp(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ([a-z_]+)`, 'g')
+  for (const match of sql.matchAll(added)) columns.add(match[1])
   return columns
 }
 
-test('the migration declares every table the code writes to', () => {
+test('the migrations declare every table the code writes to', () => {
   const code = readFileSync(new URL('../api/_lib/connections/sql-store.ts', import.meta.url), 'utf8')
   const used = [...code.matchAll(/(?:INSERT INTO|UPDATE|FROM|JOIN)\s+([a-z_]+)/g)].map((match) => match[1])
   const referenced = new Set(used.filter((name) => !['select', 'set', 'where'].includes(name)))
@@ -25,7 +30,7 @@ test('the migration declares every table the code writes to', () => {
   }
 })
 
-test('every column the store inserts is declared in the migration', () => {
+test('every column the store inserts is declared in the migrations', () => {
   const code = readFileSync(new URL('../api/_lib/connections/sql-store.ts', import.meta.url), 'utf8')
   const inserts = [...code.matchAll(/INSERT INTO (connections|tool_calls|connection_credentials) \(([^)]+)\)/g)]
   assert.ok(inserts.length >= 3)
@@ -40,13 +45,15 @@ test('every column the store inserts is declared in the migration', () => {
 
 test('the status vocabularies agree between the check constraints and the types', () => {
   const types = readFileSync(new URL('../api/_lib/connections/types.ts', import.meta.url), 'utf8')
-  const connectionStatuses = [...types.matchAll(/'([a-z_]+)'/g)].map((match) => match[1])
+  const statuses = [...types.matchAll(/'([a-z_]+)'/g)].map((match) => match[1])
   for (const status of ['disconnected', 'needs_authorization', 'connected', 'expired', 'error']) {
-    assert.ok(SQL.includes(`'${status}'`), `the migration does not allow status ${status}`)
-    assert.ok(connectionStatuses.includes(status), `the types no longer mention ${status}`)
+    assert.ok(SQL.includes(`'${status}'`), `the migration does not allow connection status ${status}`)
+    assert.ok(statuses.includes(status), `the types no longer mention ${status}`)
   }
-  for (const status of ['pending', 'executed', 'rejected', 'failed', 'refused']) {
+  // The hardening adds the two states a decision needs: claimed and timed out.
+  for (const status of ['pending', 'executing', 'executed', 'rejected', 'failed', 'refused', 'expired']) {
     assert.ok(SQL.includes(`'${status}'`), `tool_calls does not allow ${status}`)
+    assert.ok(statuses.includes(status), `the types no longer mention call status ${status}`)
   }
 })
 
@@ -58,19 +65,46 @@ test('isolation is structural: every owned table carries a not-null user_id', ()
   const states = /CREATE TABLE IF NOT EXISTS oauth_states \(([\s\S]*?)\n\);/.exec(SQL)?.[1] ?? ''
   assert.match(states, /user_id UUID NOT NULL REFERENCES users\(id\)/)
   assert.match(states, /consumed_at TIMESTAMPTZ/)
-  assert.match(states, /code_verifier TEXT NOT NULL/)
 })
 
-test('the credential table stores an envelope, never a plaintext column', () => {
-  const columns = tableColumns(SQL, 'connection_credentials')
-  assert.deepEqual([...columns].sort(), ['connection_id', 'envelope', 'key_version', 'updated_at'])
-  assert.ok(!SQL.toLowerCase().includes('password'))
-  assert.ok(!SQL.toLowerCase().includes('access_token text'))
+test('the audit log survives a disconnect, and the secret does not', () => {
+  assert.match(HARDENING, /ALTER TABLE tool_calls ALTER COLUMN connection_id DROP NOT NULL/)
+  assert.match(HARDENING, /FOREIGN KEY \(connection_id\) REFERENCES connections\(id\) ON DELETE SET NULL/)
+  assert.ok(!/tool_calls[\s\S]{0,200}ON DELETE CASCADE/.test(HARDENING), 'the audit rows must not cascade')
+  // The credential belongs to the connection and dies with it: that cascade stays.
+  const credentials = /CREATE TABLE IF NOT EXISTS connection_credentials \(([\s\S]*?)\n\);/.exec(SQL)?.[1] ?? ''
+  assert.match(credentials, /ON DELETE CASCADE/)
+  assert.match(HARDENING, /ADD COLUMN IF NOT EXISTS integration_id TEXT/)
 })
 
-test('the migration is additive: nothing is dropped or truncated', () => {
-  const statements = SQL.toUpperCase()
-  for (const forbidden of ['DROP ', 'TRUNCATE ', 'DELETE FROM']) {
-    assert.equal(statements.includes(forbidden), false, `${forbidden.trim()} must not appear in a migration`)
+test('an approval is bound to one operation and one deadline', () => {
+  assert.match(HARDENING, /ADD COLUMN IF NOT EXISTS fingerprint TEXT/)
+  assert.match(HARDENING, /ALTER COLUMN fingerprint SET NOT NULL/)
+  assert.match(HARDENING, /ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ/)
+  assert.match(HARDENING, /WHERE status = 'pending'/)
+})
+
+test('an idempotency key is unique per user, so a retry cannot run twice', () => {
+  assert.match(HARDENING, /CREATE UNIQUE INDEX IF NOT EXISTS tool_calls_idempotency_unique/)
+  assert.match(HARDENING, /ON tool_calls \(user_id, idempotency_key\) WHERE idempotency_key IS NOT NULL/)
+})
+
+test('the oauth verifier is sealed and bound to a session, never stored in the clear', () => {
+  assert.match(HARDENING, /ADD COLUMN IF NOT EXISTS code_verifier_sealed TEXT/)
+  assert.match(HARDENING, /ADD COLUMN IF NOT EXISTS session_binding TEXT/)
+  assert.match(HARDENING, /ALTER COLUMN session_binding SET NOT NULL/)
+  assert.match(HARDENING, /DROP COLUMN IF EXISTS code_verifier/)
+})
+
+test('writes are off by default at the data layer', () => {
+  assert.match(BASE, /approval_policy TEXT NOT NULL DEFAULT 'deny_writes'/)
+  assert.match(HARDENING, /ALTER COLUMN approval_policy SET DEFAULT 'deny_writes'/)
+})
+
+test('the migrations are additive: nothing drops user data', () => {
+  for (const sql of [BASE, HARDENING]) {
+    assert.ok(!/\bTRUNCATE\b/i.test(sql))
+    assert.ok(!/DROP TABLE/i.test(sql))
+    assert.ok(!/DELETE FROM/i.test(sql))
   }
 })

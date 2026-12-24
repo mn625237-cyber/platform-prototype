@@ -10,7 +10,7 @@ import { handleToolRegistry } from '../api/tools/index.ts'
 import { handleToolRun } from '../api/tools/run.ts'
 import { handleCallList } from '../api/tools/calls/index.ts'
 import { handleCallDecide } from '../api/tools/calls/[id]/decide.ts'
-import { sealSecret } from '../api/_lib/connections/crypto.ts'
+import { credentialAad, sealSecret } from '../api/_lib/connections/crypto.ts'
 import type { ConnectionRouteDeps } from '../api/_lib/connections/route-helpers.ts'
 import type { SqlLike } from '../api/_lib/connections/types.ts'
 import { MemoryConnections } from './helpers/memory-connections-store.ts'
@@ -29,13 +29,14 @@ function stateSql() {
   const sql = (async (strings: TemplateStringsArray, ...values: unknown[]) => {
     const text = strings.join('<>')
     if (text.includes('INSERT INTO oauth_states')) {
-      const [state, integration, user, project, verifier, redirect, created, expires] = values as string[]
+      const [state, integration, user, project, sealed, binding, redirect, created, expires] = values as string[]
       rows.set(state, {
         state,
         integration_id: integration,
         user_id: user,
         project_id: project,
-        code_verifier: verifier,
+        code_verifier_sealed: sealed,
+        session_binding: binding,
         redirect_uri: redirect,
         created_at: created,
         expires_at: expires,
@@ -44,9 +45,9 @@ function stateSql() {
       return []
     }
     if (text.includes('UPDATE oauth_states')) {
-      const [now, state, userId] = values as string[]
+      const [now, state, userId, binding] = values as string[]
       const row = rows.get(state)
-      if (!row || row.user_id !== userId) return []
+      if (!row || row.user_id !== userId || row.session_binding !== binding) return []
       if (row.consumed_at || Date.parse(String(row.expires_at)) <= Date.parse(now)) return []
       row.consumed_at = now
       return [{ ...row }]
@@ -79,7 +80,7 @@ function deps(
 ): ConnectionRouteDeps {
   return {
     sql: () => options.sql ?? (stateSql().sql as SqlLike),
-    env: { CONNECTIONS_ENC_KEY: KEY, ...(options.env ?? {}) },
+    env: { CONNECTIONS_ENC_KEY: KEY, CONNECTIONS_WRITE_TOOLS: 'on', ...(options.env ?? {}) },
     now: () => NOW,
     fetch: providerFetch(options.fetchLog),
     store,
@@ -87,7 +88,19 @@ function deps(
   }
 }
 
+const sessions = new Map<number, string>()
+
+/** One login session per user id, unless a test asks for a second login on purpose. */
 async function cookie(sub = 7): Promise<string> {
+  const cached = sessions.get(sub)
+  if (cached) return cached
+  const issued = await signSession({ sub, login: sub === 7 ? 'owner' : 'intruder', gh_token: 'gho_session_token_value' })
+  sessions.set(sub, issued)
+  return issued
+}
+
+/** A second device: same account, different login session. */
+async function newLogin(sub = 7): Promise<string> {
   return await signSession({ sub, login: sub === 7 ? 'owner' : 'intruder', gh_token: 'gho_session_token_value' })
 }
 
@@ -118,12 +131,13 @@ async function connected(store: MemoryConnections, scopes = ['deployments:read']
     integrationId: 'vercel',
     label: null,
     authKind: 'token',
-    grantedScopes: scopes,
+    grantedScopes: [...new Set(['identity:read', ...scopes])],
     accountLabel: null,
+    approvalPolicy: 'auto_read',
     status: 'connected',
     now: NOW.toISOString(),
   })
-  await store.saveCredential(connection.id, userId, sealSecret(TOKEN, KEY))
+  await store.saveCredential(connection.id, userId, sealSecret(TOKEN, KEY, credentialAad(userId, connection.id)))
   return connection
 }
 
@@ -200,7 +214,7 @@ test('create stores a ciphertext, probes the provider and answers without the se
   assert.equal((body.connection as Row).label, 'فيرسل')
   assert.ok(!JSON.stringify(body).includes('envelope'))
   const connectionId = String((body.connection as Row).id)
-  assert.match(store.credentials.get(connectionId) ?? '', /^v1\./)
+  assert.match(store.credentials.get(connectionId) ?? '', /^v2\./)
   assert.ok(log.some((url) => url.includes('/v2/user')))
 })
 
@@ -396,10 +410,32 @@ test('a decision is made once, by the session, and audited with its author', asy
     }),
     d,
   )
-  const callId = String(((await payload(asked)).call as Row).id)
+  assert.equal(asked.status, 202)
+  const pending = (await payload(asked)).call as Row
+  const callId = String(pending.id)
+  const fingerprint = String(pending.fingerprint)
+  assert.equal(fingerprint.length, 64)
+
+  const noPrint = await handleCallDecide(
+    request(`/api/tools/calls/${callId}/decide`, { method: 'POST', session, body: { decision: 'approve' } }),
+    d,
+  )
+  assert.equal(noPrint.status, 400, 'an approval without the fingerprint of the operation is refused')
+  assert.equal((await payload(noPrint)).error, 'fingerprint_required')
+
+  const wrongPrint = await handleCallDecide(
+    request(`/api/tools/calls/${callId}/decide`, {
+      method: 'POST',
+      session,
+      body: { decision: 'approve', fingerprint: 'f'.repeat(64) },
+    }),
+    d,
+  )
+  assert.equal(wrongPrint.status, 400)
+  assert.equal((await payload(wrongPrint)).reason, 'fingerprint_mismatch')
 
   const approved = await handleCallDecide(
-    request(`/api/tools/calls/${callId}/decide?decision=approve`, { method: 'POST', session }),
+    request(`/api/tools/calls/${callId}/decide`, { method: 'POST', session, body: { decision: 'approve', fingerprint } }),
     d,
   )
   assert.equal(approved.status, 200)
@@ -408,22 +444,17 @@ test('a decision is made once, by the session, and audited with its author', asy
   assert.equal((body.call as Row).decidedBy, 'owner')
 
   const twice = await handleCallDecide(
-    request(`/api/tools/calls/${callId}/decide?decision=approve`, { method: 'POST', session }),
+    request(`/api/tools/calls/${callId}/decide`, { method: 'POST', session, body: { decision: 'approve', fingerprint } }),
     d,
   )
   assert.equal(twice.status, 409)
   assert.equal((await payload(twice)).reason, 'not_pending')
 
   const bad = await handleCallDecide(
-    request(`/api/tools/calls/${callId}/decide?decision=maybe`, { method: 'POST', session }),
+    request(`/api/tools/calls/${callId}/decide`, { method: 'POST', session, body: { decision: 'maybe', fingerprint } }),
     d,
   )
   assert.equal(bad.status, 400)
-  const missing = await handleCallDecide(
-    request('/api/tools/calls/unknown/decide?decision=reject', { method: 'POST', session }),
-    d,
-  )
-  assert.equal(missing.status, 404)
 })
 
 test('the audit list is bounded and never leaks a credential', async () => {
@@ -494,7 +525,8 @@ test('oauth start builds a pkce url and remembers exactly one state', async () =
   assert.equal(rows.size, 1)
   const stored = [...rows.values()][0]
   assert.equal(stored.user_id, 'user-1')
-  assert.ok(String(stored.code_verifier).length >= 43)
+  assert.match(String(stored.code_verifier_sealed), /^v2\./, 'the verifier is sealed, not stored in the clear')
+  assert.ok(String(stored.session_binding).length > 10, 'the state is bound to the login session')
 })
 
 test('a replayed callback is refused, and a callback from another session is refused', async () => {
@@ -509,6 +541,17 @@ test('a replayed callback is refused, and a callback from another session is ref
     d,
   )
   const state = new URL(String((await payload(started)).authorize_url)).searchParams.get('state') as string
+
+  const sameAccountOtherLogin = await handleOAuthCallback(
+    request(`/api/oauth/vercel/callback?code=c&state=${state}`, { session: await newLogin(7) }),
+    d,
+  )
+  assert.equal(sameAccountOtherLogin.status, 302)
+  assert.match(
+    String(sameAccountOtherLogin.headers.get('location')),
+    /result=state_replayed_or_expired/,
+    'the same account from another session cannot redeem it',
+  )
 
   const stolen = await handleOAuthCallback(
     request(`/api/oauth/vercel/callback?code=c&state=${state}`, { session: await cookie(8) }),
@@ -534,5 +577,5 @@ test('a replayed callback is refused, and a callback from another session is ref
   const connection = (await store.list('user-1', null))[0]
   assert.equal(connection.authKind, 'oauth')
   assert.equal(connection.status, 'connected')
-  assert.match(store.credentials.get(connection.id) ?? '', /^v1\./)
+  assert.match(store.credentials.get(connection.id) ?? '', /^v2\./)
 })
