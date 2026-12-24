@@ -17,10 +17,16 @@ export type NoticeClaim = {
   taskId: string
   errorMessage: string
   checkpoint: unknown
+  /** Why reconciliation held the row; written with the notice for auditing. */
+  audit?: Record<string, unknown>
 }
 
 export async function claimUnconfirmedNotice(sql: NoticeSql, params: NoticeClaim): Promise<boolean> {
-  const checkpoint = { ...(params.checkpoint as Record<string, unknown>), stopUnconfirmed: true }
+  const checkpoint = {
+    ...(params.checkpoint as Record<string, unknown>),
+    stopUnconfirmed: true,
+    ...(params.audit ? { reconcile: params.audit } : {}),
+  }
   const rows = (await sql`
     UPDATE tasks SET
       error_message = ${params.errorMessage},
