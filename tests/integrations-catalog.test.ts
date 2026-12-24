@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { declaredRisks, findSpec, isDeclared, listSpecs, scopeLabels } from '../api/_lib/integrations/catalog.ts'
+import { declaredRisks, findSpec, isDeclared, listSpecs } from '../api/_lib/integrations/catalog.ts'
 
 /**
  * The catalog is the only place a capability can be granted, so these invariants
@@ -17,37 +17,43 @@ test('every integration declares an identity, a summary and an auth kind', () =>
     assert.ok(['app_installation', 'oauth_mcp'].includes(spec.authKind), `${spec.id} auth kind`)
     assert.ok(spec.scopes.length > 0, `${spec.id} declares no scope`)
     for (const scope of spec.scopes) {
-      assert.match(scope.id, /^[a-z_]+:(read|write)$|^[a-z-]+:(read|write)$/i, `${spec.id} scope id ${scope.id}`)
+      // `<resource>:<verb>`; the verb may be cancel/create/promote, not only read/write.
+      assert.match(scope.id, /^[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*$/, `${spec.id} scope id ${scope.id}`)
       assert.ok(scope.label.length > 0, `${spec.id} scope ${scope.id} has no label`)
     }
   }
 })
 
-test('Vercel may not declare a deploy, promote, secret or delete capability', () => {
+test('Vercel declares only the writes its API documents, each one gated', () => {
   const vercel = findSpec('vercel')
   assert.ok(vercel)
-  assert.deepEqual(declaredRisks(vercel), ['read'], 'Vercel is read-only by declaration')
+  assert.deepEqual(declaredRisks(vercel), ['read', 'write', 'deploy'])
+  const writes = vercel.scopes.filter((scope) => scope.risk !== 'read')
+  assert.deepEqual(
+    writes.map((scope) => `${scope.id}:${scope.risk}`).sort(),
+    ['deployments:cancel:write', 'deployments:create:deploy', 'projects:promote:deploy'],
+  )
   for (const scope of vercel.scopes) {
-    assert.equal(scope.risk, 'read', `Vercel scope ${scope.id} must stay read-only`)
-    assert.equal(/:write$/.test(scope.id), false, `Vercel scope ${scope.id} must not write`)
-    assert.equal(/^(promote|env:|deployments:delete)/.test(scope.id), false, `Vercel must not grant ${scope.id}`)
+    assert.equal(scope.risk === 'secret', false, 'Vercel never gets a secret scope')
+    assert.equal(/:delete$/.test(scope.id), false, 'Vercel never gets a delete scope')
+    assert.equal(/^env:write$/.test(scope.id), false, 'environment values are never written')
   }
-  assert.equal(scopeLabels(vercel).some((line) => line.includes('(write)')), false)
-  for (const deny of ['deploy:production', 'promote', 'env:write', 'deployments:delete']) {
+  for (const deny of ['env:write', 'deployments:delete', 'domains:write']) {
     assert.ok(vercel.forbidden.includes(deny), `Vercel must name ${deny} as forbidden`)
   }
 })
 
-test('Neon may not declare a write, migration or branch-delete capability', () => {
+test('Neon declares one branch write and one explicit sql write, nothing wider', () => {
   const neon = findSpec('neon')
   assert.ok(neon)
-  assert.deepEqual(declaredRisks(neon), ['read'])
+  assert.deepEqual(declaredRisks(neon), ['read', 'write', 'deploy'])
   assert.deepEqual(
-    neon.scopes.map((scope) => scope.id).sort(),
-    ['diagnostics:read', 'schema:read'],
+    neon.scopes.filter((scope) => scope.risk !== 'read').map((scope) => `${scope.id}:${scope.risk}`).sort(),
+    ['branches:create:write', 'sql:write:deploy'],
   )
-  assert.ok(neon.forbidden.includes('sql:write'))
   assert.ok(neon.forbidden.includes('migrations:apply'))
+  assert.ok(neon.forbidden.includes('branch:delete'))
+  assert.equal(neon.scopes.some((scope) => scope.risk === 'secret'), false)
 })
 
 test('GitHub declares where it writes, and marks the rest forbidden', () => {
@@ -75,8 +81,10 @@ test('a scope the catalog does not declare is refused', () => {
   assert.ok(vercel && neon)
   assert.equal(isDeclared(vercel, 'deployments:read'), true)
   assert.equal(isDeclared(vercel, 'deployments:write'), false)
-  assert.equal(isDeclared(vercel, 'promote'), false)
-  assert.equal(isDeclared(neon, 'sql:write'), false)
+  assert.equal(isDeclared(vercel, 'env:write'), false)
+  assert.equal(isDeclared(vercel, 'deployments:delete'), false)
+  assert.equal(isDeclared(neon, 'migrations:apply'), false)
+  assert.equal(isDeclared(neon, 'branch:delete'), false)
 })
 
 test('the catalog holds no credential value, only variable names', () => {

@@ -34,17 +34,42 @@ function makeDb() {
     if (/FROM integrations WHERE id = <>/.test(text)) {
       return states.filter((row) => row.id === values[0]).map((row) => ({ ...row }))
     }
+    if (/INSERT INTO integrations \(id, provider, status, consent, last_probe_at\)/.test(text)) {
+      // The probe claim: atomic, and it may create the row the first time.
+      // Bound order: id, provider, insert-time, update-time, cutoff.
+      const [id, , , now, cutoff] = values as [string, string, string, string, string]
+      const existing = states.find((row) => row.id === id)
+      if (!existing) {
+        states.push({
+          id,
+          provider: id,
+          status: 'disconnected',
+          consent: 'none',
+          credential_ref: null,
+          last_probe_at: now,
+          last_probe_ok: null,
+          last_detail: null,
+          updated_at: now,
+        })
+        return [{ id }]
+      }
+      const last = existing.last_probe_at ? Date.parse(String(existing.last_probe_at)) : Number.NaN
+      if (Number.isFinite(last) && last > Date.parse(cutoff)) return []
+      existing.last_probe_at = now
+      return [{ id }]
+    }
     if (/INSERT INTO integrations/.test(text)) {
       const [id, provider, status, consent, credentialRef, probeAt, probeOk, probeDetail, updatedAt] = values
+      const previous = states.find((item) => item.id === id)
       const row: Row = {
         id,
         provider,
         status,
         consent,
         credential_ref: credentialRef,
-        last_probe_at: probeAt,
-        last_probe_ok: probeOk,
-        last_detail: probeDetail,
+        last_probe_at: probeAt ?? previous?.last_probe_at ?? null,
+        last_probe_ok: probeOk ?? previous?.last_probe_ok ?? null,
+        last_detail: probeDetail ?? previous?.last_detail ?? null,
         updated_at: updatedAt,
       }
       const index = states.findIndex((item) => item.id === id)
@@ -391,4 +416,74 @@ test('pathParam refuses a broken escape instead of throwing', () => {
   assert.equal(pathParam(broken, /\/api\/integrations\/([^/]+)\/verify$/), null)
   const good = new Request('https://app.test/api/integrations/vercel/verify', { method: 'POST' })
   assert.equal(pathParam(good, /\/api\/integrations\/([^/]+)\/verify$/), 'vercel')
+})
+
+function streamOf(text: string, chunkSize = 4096): ReadableStream<Uint8Array> {
+  const bytes = Buffer.from(text)
+  let offset = 0
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset >= bytes.length) {
+        controller.close()
+        return
+      }
+      controller.enqueue(new Uint8Array(bytes.subarray(offset, offset + chunkSize)))
+      offset += chunkSize
+    },
+  })
+}
+
+function streamedRequest(path: string, session: string, body: string, declaredLength?: number): Request {
+  const headers: Record<string, string> = {
+    host: 'app.test',
+    origin: 'https://app.test',
+    cookie: `${SESSION_COOKIE}=${session}`,
+    'content-type': 'application/json',
+  }
+  if (declaredLength !== undefined) headers['content-length'] = String(declaredLength)
+  return new Request(`https://app.test${path}`, {
+    method: 'POST',
+    headers,
+    body: streamOf(body),
+    duplex: 'half',
+  } as RequestInit & { duplex: 'half' })
+}
+
+test('a large body is refused even when no content-length is declared', async () => {
+  const body = JSON.stringify({ scopeId: 'contents:write', risk: 'write', payload: { text: 'x'.repeat(200_000) } })
+  const response = await handleActionRequest(
+    streamedRequest('/api/integrations/github/actions', await cookie(), body),
+    deps(),
+  )
+  assert.equal(response.status, 413)
+  assert.equal((await payload(response)).error, 'payload_too_large')
+})
+
+test('a large body is refused even when content-length lies about its size', async () => {
+  const body = JSON.stringify({ scopeId: 'contents:write', risk: 'write', payload: { text: 'x'.repeat(200_000) } })
+  const response = await handleActionRequest(
+    streamedRequest('/api/integrations/github/actions', await cookie(), body, 12),
+    deps(),
+  )
+  assert.equal(response.status, 413, 'the declared length is a hint, the bytes are the fact')
+})
+
+test('a body just under the cap is still read normally', async () => {
+  const body = JSON.stringify({ scopeId: 'deployments:read', risk: 'read', payload: { take: 1 } })
+  const response = await handleActionRequest(
+    streamedRequest('/api/integrations/vercel/actions', await cookie(), body),
+    deps(),
+  )
+  assert.notEqual(response.status, 413)
+})
+
+test('two probes that arrive together: exactly one runs', async () => {
+  const shared = deps({ env: {} })
+  const session = await cookie()
+  const [first, second] = await Promise.all([
+    handleVerify(request('/api/integrations/vercel/verify', { method: 'POST', session, body: {} }), shared),
+    handleVerify(request('/api/integrations/vercel/verify', { method: 'POST', session, body: {} }), shared),
+  ])
+  const statuses = [first.status, second.status].sort((a, b) => a - b)
+  assert.deepEqual(statuses, [200, 429], 'the claim is atomic: one window, one probe')
 })

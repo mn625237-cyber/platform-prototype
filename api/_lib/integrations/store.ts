@@ -15,6 +15,29 @@ import {
 
 export type SqlLike = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>
 
+/**
+ * Take the probe window in one statement. Two requests that arrive together
+ * both run this UPDATE; the database evaluates the predicate, so exactly one of
+ * them can win and the other must wait instead of racing a read.
+ */
+export async function claimProbe(
+  sql: SqlLike,
+  integrationId: IntegrationId,
+  now: Date,
+  minIntervalMs: number,
+): Promise<boolean> {
+  const cutoff = new Date(now.getTime() - minIntervalMs).toISOString()
+  const rows = (await sql`
+    INSERT INTO integrations (id, provider, status, consent, last_probe_at)
+    VALUES (${integrationId}, ${integrationId}, 'disconnected', 'none', ${now.toISOString()})
+    ON CONFLICT (id) DO UPDATE
+      SET last_probe_at = ${now.toISOString()}
+      WHERE integrations.last_probe_at IS NULL OR integrations.last_probe_at <= ${cutoff}
+    RETURNING id
+  `) as Array<{ id: string }>
+  return rows.length > 0
+}
+
 export type ActionStatus = 'pending' | 'approved' | 'rejected' | 'executed' | 'failed'
 
 export type ActionState = {
@@ -146,9 +169,11 @@ export async function saveState(sql: SqlLike, next: StateUpdate): Promise<void> 
       status = EXCLUDED.status,
       consent = EXCLUDED.consent,
       credential_ref = EXCLUDED.credential_ref,
-      last_probe_at = EXCLUDED.last_probe_at,
-      last_probe_ok = EXCLUDED.last_probe_ok,
-      last_detail = EXCLUDED.last_detail,
+      -- A write that ran no probe must not erase the record of the last one, and
+      -- must not erase the claim that keeps the next click waiting.
+      last_probe_at = COALESCE(EXCLUDED.last_probe_at, integrations.last_probe_at),
+      last_probe_ok = COALESCE(EXCLUDED.last_probe_ok, integrations.last_probe_ok),
+      last_detail = COALESCE(EXCLUDED.last_detail, integrations.last_detail),
       updated_at = EXCLUDED.updated_at
   `
 }
