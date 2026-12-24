@@ -219,3 +219,63 @@ test('a new connection defaults to deny_writes', async () => {
   const row = (await db.query<Row>('SELECT approval_policy FROM connections')).rows[0]
   assert.equal(row.approval_policy, 'deny_writes')
 })
+
+test('a state created after the migration survives a re-run, and the old ones stay closed', async () => {
+  const db = await freshDatabase()
+  await seedLegacy(db)
+  await db.exec(HARDENING)
+
+  // A flow started by the new code, after the migration ran: sealed and session-bound.
+  await db.query(
+    `INSERT INTO oauth_states (state, integration_id, user_id, redirect_uri, expires_at,
+                               code_verifier_sealed, session_binding)
+     VALUES ('state-after-006', 'vercel', '11111111-1111-1111-1111-111111111111',
+             'https://app.test/api/oauth/vercel/callback', now() + interval '10 minutes',
+             'v2.iv.tag.cipher', 'session-fingerprint-abc')`,
+  )
+
+  await db.exec(HARDENING) // second application, now with a live row present
+  await db.exec(HARDENING) // third
+
+  const fresh = (await db.query<Row>(
+    `SELECT consumed_at, code_verifier_sealed, session_binding FROM oauth_states WHERE state = 'state-after-006'`,
+  )).rows[0]
+  assert.equal(fresh.consumed_at, null, 'a live flow must not be burned by re-applying the migration')
+  assert.equal(fresh.code_verifier_sealed, 'v2.iv.tag.cipher')
+  assert.equal(fresh.session_binding, 'session-fingerprint-abc')
+
+  // And it is still redeemable exactly the way the application redeems it.
+  const redeemed = await db.query<Row>(
+    `UPDATE oauth_states SET consumed_at = now()
+     WHERE state = 'state-after-006' AND user_id = '11111111-1111-1111-1111-111111111111'
+       AND session_binding = 'session-fingerprint-abc'
+       AND consumed_at IS NULL AND expires_at > now()
+     RETURNING state`,
+  )
+  assert.equal(redeemed.rows.length, 1, 'the new state is valid, so the migration preserved it')
+
+  const legacy = (await db.query<Row>(`SELECT consumed_at FROM oauth_states WHERE state = 'state-legacy'`)).rows[0]
+  assert.ok(legacy.consumed_at, 'the legacy flow is still closed after two more applications')
+})
+
+test('re-applying with a live state present changes nothing else', async () => {
+  const db = await freshDatabase()
+  await seedLegacy(db)
+  await db.exec(HARDENING)
+  await db.query(
+    `INSERT INTO oauth_states (state, integration_id, user_id, redirect_uri, expires_at,
+                               code_verifier_sealed, session_binding)
+     VALUES ('state-live', 'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
+             now() + interval '10 minutes', 'sealed', 'binding')`,
+  )
+  const snapshot = async () => ({
+    states: (await db.query<Row>(
+      `SELECT state, consumed_at, code_verifier_sealed, session_binding FROM oauth_states ORDER BY state`,
+    )).rows,
+    calls: (await db.query<Row>(`SELECT id, status, error FROM tool_calls ORDER BY id`)).rows,
+  })
+  await db.exec(HARDENING)
+  const before = await snapshot()
+  await db.exec(HARDENING)
+  assert.deepEqual(await snapshot(), before)
+})

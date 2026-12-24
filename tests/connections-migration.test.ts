@@ -112,6 +112,11 @@ test('the oauth verifier is sealed and bound to a session, never stored in the c
   assert.match(HARDENING, /DROP COLUMN IF EXISTS code_verifier/)
   // Old flows are closed, not relabelled; live ones must be complete.
   assert.match(HARDENING, /UPDATE oauth_states\s+SET consumed_at = COALESCE\(consumed_at, now\(\)\)/)
+  // Only states written before the binding existed are closed; a live one is left alone.
+  assert.match(
+    HARDENING,
+    /WHERE consumed_at IS NULL\s+AND \(code_verifier_sealed IS NULL OR session_binding IS NULL\)/,
+  )
   assert.match(HARDENING, /oauth_states_live_binding_check/)
 })
 

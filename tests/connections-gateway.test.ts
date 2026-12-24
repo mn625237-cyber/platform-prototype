@@ -18,6 +18,7 @@ const USER = 'user-1'
 const OTHER = 'user-2'
 const TOKEN = 'vercel-token-that-must-never-appear-in-audit'
 const WRITES_ON = { CONNECTIONS_ENC_KEY: KEY, CONNECTIONS_WRITE_TOOLS: 'on' }
+const WRITES_OFF = { CONNECTIONS_ENC_KEY: KEY }
 
 type Call = { url: string; init?: { method?: string; headers?: Record<string, string>; body?: string } }
 
@@ -648,4 +649,42 @@ test('parallel requests with one key run once', async () => {
   assert.equal(inFlight.length, 4, 'the losers are told the first run is in flight, not given a wrong answer')
   assert.equal(calls.length, 1, 'the provider saw one request')
   assert.equal((await store.listCalls(USER, null, 10)).length, 1, 'and one row exists')
+})
+
+test('a read approved under always_ask still runs while writes are switched off', async () => {
+  const { store, calls, deps } = setup(() => ({ status: 200, body: { projects: [{ id: 'prj_1' }] } }), WRITES_OFF)
+  const connection = await connect(store, { policy: 'always_ask' })
+  const asked = await runTool(deps, {
+    userId: USER,
+    connectionId: connection.id,
+    toolId: 'vercel.projects.list',
+    args: {},
+    actor: 'agent',
+    projectId: null,
+  })
+  assert.equal(asked.kind, 'pending')
+  if (asked.kind !== 'pending') return
+
+  const outcome = await decideToolCall(deps, approveInput(asked.call.id, asked.call.fingerprint))
+  assert.equal(outcome.kind, 'executed', 'consent for a read is not the write switch')
+  assert.equal(calls.filter((call) => call.url.includes('/v10/projects')).length, 1)
+  assert.equal((await store.getCall(asked.call.id, USER))?.status, 'executed')
+})
+
+test('a write approved while writes are switched off runs nothing at all', async () => {
+  const { store, calls, deps } = setup(undefined, WRITES_OFF)
+  const connection = await connect(store, { scopes: ['deployments:cancel'], policy: 'always_ask' })
+  const asked = await runTool(deps, {
+    userId: USER,
+    connectionId: connection.id,
+    toolId: 'vercel.deployment.cancel',
+    args: { deployment: 'dpl_1' },
+    actor: 'agent',
+    projectId: null,
+  })
+  assert.equal(asked.kind, 'refused', 'a write is refused at request time while the switch is off')
+  if (asked.kind !== 'refused') return
+  assert.equal(asked.reason, 'write_tools_disabled')
+  assert.equal(calls.length, 0)
+  assert.equal((await store.listCalls(USER, null, 10))[0].status, 'refused')
 })

@@ -256,7 +256,9 @@ export async function decideToolCall(
     const failed = await deps.store.finishCall(claimed.id, 'failed', null, 'unknown_connection', at)
     return { kind: 'refused', reason: 'unknown_connection', call: failed ?? claimed }
   }
-  if (!writeToolsEnabled(deps.env)) {
+  // The switch guards writes, not consent: a read approved under `always_ask` is
+  // still a human decision, and switching writes off must not silently disable it.
+  if (tool.risk !== 'read' && !writeToolsEnabled(deps.env)) {
     const failed = await deps.store.finishCall(claimed.id, 'failed', null, 'write_tools_disabled', at)
     return { kind: 'refused', reason: 'write_tools_disabled', call: failed ?? claimed }
   }

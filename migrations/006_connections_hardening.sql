@@ -69,9 +69,14 @@ CREATE INDEX IF NOT EXISTS tool_calls_expiry
 ALTER TABLE oauth_states ADD COLUMN IF NOT EXISTS code_verifier_sealed TEXT;
 ALTER TABLE oauth_states ADD COLUMN IF NOT EXISTS session_binding TEXT;
 
+-- Close only the states that predate the binding: a row without a sealed verifier
+-- or without a session binding can never be redeemed, so leaving it "open" would
+-- be a lie. A row written by the new code carries both and is left untouched, which
+-- is what makes a second application of this file a no-op for live flows.
 UPDATE oauth_states
   SET consumed_at = COALESCE(consumed_at, now())
-  WHERE consumed_at IS NULL;
+  WHERE consumed_at IS NULL
+    AND (code_verifier_sealed IS NULL OR session_binding IS NULL);
 
 ALTER TABLE oauth_states DROP COLUMN IF EXISTS code_verifier;
 
