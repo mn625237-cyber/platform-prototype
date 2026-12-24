@@ -13,10 +13,15 @@ import { sqlStateStore } from '../api/_lib/connections/oauth.ts'
  * throwaway cluster under the system temp directory. Constraints, partial indexes
  * and foreign keys behave here exactly as they will on the real database.
  *
- * The server binaries come from the `embedded-postgres` dev dependency (or from
- * `MIGRATION_TEST_PG_BIN` when one points at another installation). If neither is
- * present the file fails, loudly: a skipped migration test proves nothing.
+ * The server binaries come from the `embedded-postgres` dev dependency, pinned to the
+ * PostgreSQL major the deployed Neon database runs (18), or from `MIGRATION_TEST_PG_BIN`
+ * when one points at another installation — which must then also be 18. If neither is
+ * present, or the version is wrong, the file fails loudly: a skipped migration test
+ * proves nothing, and neither does one on a different server version.
  */
+/** Neon runs PostgreSQL 18; a test on another major proves the wrong thing. */
+const EXPECTED_PG_MAJOR = 18
+
 const HARDENING = readFileSync(new URL('../migrations/006_connections_hardening.sql', import.meta.url), 'utf8')
 
 /**
@@ -139,6 +144,8 @@ export type Database = {
 type Cluster = { bin: string; dataDir: string; socketDir: string; port: number; server: ChildProcess; admin: Client }
 
 let cluster: Cluster
+/** The postmaster as soon as it exists, so a failed assertion can never leak it. */
+let startedServer: ChildProcess | null = null
 const opened: Client[] = []
 let databaseCounter = 0
 
@@ -189,12 +196,14 @@ function run(bin: string, args: string[], libDir: string) {
 function refuseRealDatabase(): void {
   const leaked = REAL_DB_ENV.filter((key) => (process.env[key] ?? '').trim() !== '')
   assert.deepEqual(leaked, [], `refusing to run: ${leaked.join(', ')} point this process at a real database`)
-  const localOrDedicatedCi =
-    process.env.npm_lifecycle_event === 'test' ||
-    process.env.NODE_ENV === 'test' ||
-    process.env.CI_MIGRATION_TEST === 'isolated' ||
-    process.env.CI !== 'true'
-  assert.ok(localOrDedicatedCi, 'refusing to run outside a local shell or a CI job dedicated to this test')
+
+  // No inference about "looks local": the runner says which of the two places it is.
+  const declared = (process.env.PG_TEST_ENV ?? '').trim()
+  assert.ok(
+    declared === 'local' || declared === 'isolated-ci',
+    `refusing to run: PG_TEST_ENV is "${declared}". Set it to "local" on a workstation or ` +
+      '"isolated-ci" in a CI job dedicated to this test; this file starts a database server and will not guess.',
+  )
 }
 
 async function assertIsolatedCluster(admin: Client, expectedDataDir: string): Promise<void> {
@@ -211,7 +220,13 @@ async function assertIsolatedCluster(admin: Client, expectedDataDir: string): Pr
   assert.equal(identity.listen_addresses, '', 'the server listens on a unix socket only: nothing answers over a network')
   assert.equal(identity.addr, null, 'and this session arrived over that socket')
   assert.doesNotMatch(identity.version, /PGlite/i, 'a real postmaster answered, not an embedded stand-in')
-  assert.match(identity.version, /^PostgreSQL \d+/, 'the answer names the server and its version')
+  const version = /^PostgreSQL (\d+)(?:\.(\d+))?/.exec(identity.version)
+  assert.ok(version, `the answer names the server and its version: ${identity.version}`)
+  assert.equal(
+    Number(version[1]),
+    EXPECTED_PG_MAJOR,
+    `the test server must be PostgreSQL ${EXPECTED_PG_MAJOR}, the major the deployed database runs; this one is ${version[1]}`,
+  )
   const startedAt = Date.parse(identity.started)
   assert.ok(Date.now() - startedAt < 5 * 60 * 1000, 'the postmaster started for this run')
 }
@@ -234,6 +249,7 @@ before(async () => {
     stdio: ['ignore', 'ignore', 'pipe'],
     env: libEnv,
   })
+  startedServer = server
   let lastError = ''
   const deadline = Date.now() + 30_000
   let admin: Client | null = null
@@ -256,12 +272,13 @@ before(async () => {
 after(async () => {
   for (const client of opened) await client.end().catch(() => {})
   if (cluster?.admin) await cluster.admin.end().catch(() => {})
-  if (cluster?.server) {
-    const exited = new Promise((resolve) => cluster.server.once('exit', resolve))
-    cluster.server.kill('SIGINT')
+  const server = cluster?.server ?? startedServer
+  if (server && server.exitCode === null) {
+    const exited = new Promise((resolve) => server.once('exit', resolve))
+    server.kill('SIGINT')
     await exited
-    rmSync(path.dirname(cluster.dataDir), { recursive: true, force: true })
   }
+  if (cluster?.dataDir) rmSync(path.dirname(cluster.dataDir), { recursive: true, force: true })
 })
 
 /** A fresh, isolated, empty database inside that cluster, with the real files applied. */

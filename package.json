@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test": "node --import ./tests/ts-resolve.mjs --test --experimental-strip-types tests/*.test.ts",
+    "test": "PG_TEST_ENV=local node --import ./tests/ts-resolve.mjs --test --experimental-strip-types tests/*.test.ts",
     "typecheck:api": "tsc -p tsconfig.api.json"
   },
   "dependencies": {
@@ -29,7 +29,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
-    "embedded-postgres": "^19.0.0-beta.20",
+    "embedded-postgres": "^18.7.0-beta.19",
     "eslint": "^10.15.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
