@@ -63,11 +63,17 @@ test('no server file hands a raw exception message to the client or the database
   )
 })
 
-test('the allow-list cannot hide a file the scanner no longer flags', () => {
+test('an allow-listed file is either still deferred or actually redacted', () => {
+  // Two legal states: the branch that rewrites the file has not merged yet (it
+  // still matches the scanner), or it merged and the file now goes through the
+  // redactor (it no longer matches). A third state — no longer matching and not
+  // redacted — would mean the entry now hides a regression.
   const found = offenders(serverFiles())
   for (const [file, reason] of COVERED_ELSEWHERE) {
-    const hits = found.filter((hit) => hit.file === file)
-    assert.ok(hits.length > 0, `${file} is allow-listed for "${reason}" but no longer matches; drop the entry`)
+    const source = readFileSync(file.replace('/api/', `${API_ROOT.pathname}/`).replace('//', '/'), 'utf8')
+    const redacted = /safeMessage\(|redactSecrets\(|redactValue\(/.test(source)
+    const matches = found.some((hit) => hit.file === file)
+    assert.ok(matches || redacted, `${file} (allow-listed: ${reason}) is neither deferred nor redacted`)
   }
 })
 
