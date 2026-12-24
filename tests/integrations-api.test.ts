@@ -7,13 +7,15 @@ import { handleVerify } from '../api/integrations/[id]/verify.ts'
 import { handleActionList, handleActionRequest } from '../api/integrations/[id]/actions.ts'
 import { handleDecide } from '../api/integrations/actions/[actionId]/decide.ts'
 import { handleAudit } from '../api/integrations/audit.ts'
-import type { RouteDeps } from '../api/_lib/integrations/route-helpers.ts'
+import { pathParam, type RouteDeps } from '../api/_lib/integrations/route-helpers.ts'
 import type { SqlLike } from '../api/_lib/integrations/store.ts'
 import type { FetchLike } from '../api/_lib/integrations/verify.ts'
 
 process.env.SESSION_SECRET = 'integration-test-secret-that-is-long-enough'
 
 const NOW = '2026-01-01T00:00:00.000Z'
+const USER_UUID = '11111111-1111-4111-8111-111111111111'
+const GITHUB_ID = 7
 
 type Row = Record<string, unknown>
 
@@ -59,7 +61,7 @@ function makeDb() {
         risk,
         status: 'pending',
         actor,
-        requested_by: requestedBy,
+        requested_by: requestedBy === null ? null : Number(requestedBy) === GITHUB_ID ? USER_UUID : null,
         decided_by: null,
         payload: JSON.parse(String(payload)),
         result: null,
@@ -126,6 +128,7 @@ function request(
   if (init.body !== undefined) {
     headers['content-type'] = 'application/json'
     body = JSON.stringify(init.body)
+    headers['content-length'] = String(Buffer.byteLength(body))
   }
   return new Request(`https://app.test${path}`, { method: init.method ?? 'GET', headers, body })
 }
@@ -286,6 +289,7 @@ test('a write becomes a pending approval, and the log hides the payload', async 
   assert.equal(actions.length, 1)
   assert.equal(actions[0].status, 'pending')
   assert.equal(actions[0].actor, 'agent')
+  assert.equal(actions[0].requestedBy, USER_UUID, 'the requester is the user row, not the GitHub id')
   assert.equal('payload' in actions[0], false, 'the request payload is not exposed')
 })
 
@@ -338,4 +342,53 @@ test('every mutating route checks the origin, and no route reads the database UR
     assert.equal(/process\.env\.DATABASE_URL/.test(source), false)
     assert.match(source, /getSessionFromRequest/)
   }
+})
+
+test('a second probe inside the cooldown is refused instead of hammering the provider', async () => {
+  const shared = deps({ env: {} })
+  const first = await handleVerify(
+    request('/api/integrations/vercel/verify', { method: 'POST', session: await cookie(), body: {} }),
+    shared,
+  )
+  assert.equal(first.status, 200)
+  const second = await handleVerify(
+    request('/api/integrations/vercel/verify', { method: 'POST', session: await cookie(), body: {} }),
+    shared,
+  )
+  assert.equal(second.status, 429)
+  const body = await payload(second)
+  assert.equal(body.error, 'probe_throttled')
+  assert.ok(Number(body.retry_after_seconds) >= 1)
+})
+
+test('an oversized body is refused before it is parsed', async () => {
+  const response = await handleActionRequest(
+    request('/api/integrations/github/actions', {
+      method: 'POST',
+      session: await cookie(),
+      body: { scopeId: 'contents:write', risk: 'write', payload: { text: 'x'.repeat(9000) } },
+    }),
+    deps(),
+  )
+  assert.equal(response.status, 413)
+  assert.equal((await payload(response)).error, 'payload_too_large')
+})
+
+test('a malformed percent-escape in the path is a bad request, not a server error', async () => {
+  const response = await handleVerify(
+    new Request('https://app.test/api/integrations/%E0%A4%A/verify', {
+      method: 'POST',
+      headers: { host: 'app.test', origin: 'https://app.test', cookie: `${SESSION_COOKIE}=${await cookie()}` },
+      body: '{}',
+    }),
+    deps(),
+  )
+  assert.equal(response.status, 400)
+})
+
+test('pathParam refuses a broken escape instead of throwing', () => {
+  const broken = new Request('https://app.test/api/integrations/%zz/verify', { method: 'POST' })
+  assert.equal(pathParam(broken, /\/api\/integrations\/([^/]+)\/verify$/), null)
+  const good = new Request('https://app.test/api/integrations/vercel/verify', { method: 'POST' })
+  assert.equal(pathParam(good, /\/api\/integrations\/([^/]+)\/verify$/), 'vercel')
 })

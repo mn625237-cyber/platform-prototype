@@ -158,14 +158,19 @@ export type NewAction = {
   readonly action: string
   readonly risk: Risk
   readonly actor: string
-  readonly requestedBy: string | null
+  /** The GitHub user id from the session. Resolved to `users.id` inside the insert. */
+  readonly requestedBy: number | null
   readonly payload: unknown
 }
 
 export async function insertAction(sql: SqlLike, input: NewAction): Promise<ActionState> {
   const rows = (await sql`
     INSERT INTO integration_actions (integration_id, action, risk, actor, requested_by, payload, status)
-    VALUES (${input.integrationId}, ${input.action}, ${input.risk}, ${input.actor}, ${input.requestedBy}, ${JSON.stringify(input.payload ?? null)}::jsonb, 'pending')
+    VALUES (
+      ${input.integrationId}, ${input.action}, ${input.risk}, ${input.actor},
+      (SELECT id FROM users WHERE github_user_id = ${input.requestedBy} LIMIT 1),
+      ${JSON.stringify(input.payload ?? null)}::jsonb, 'pending'
+    )
     RETURNING id, integration_id, action, risk, status, actor, requested_by, decided_by, payload, result, created_at, decided_at, executed_at
   `) as ActionRow[]
   return toAction(rows[0])

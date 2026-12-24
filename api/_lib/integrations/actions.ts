@@ -31,7 +31,8 @@ export type ActionRequest = {
   readonly scopeId: string
   readonly risk: Risk
   readonly actor: string
-  readonly requestedBy: string | null
+  /** The GitHub user id from the session; the store resolves it to `users.id`. */
+  readonly requestedBy: number | null
   readonly payload: unknown
 }
 
@@ -77,7 +78,13 @@ export async function requestAction(ctx: RequestContext, request: ActionRequest)
     return { ok: true, kind: 'refused', reason: 'executor_not_implemented', action: settled ?? action }
   }
 
-  const result = await executor({ spec, scopeId: request.scopeId, payload: request.payload, now: at })
+  let result: ExecutorResult
+  try {
+    result = await executor({ spec, scopeId: request.scopeId, payload: request.payload, now: at })
+  } catch {
+    const settled = await markResult(ctx.sql, action.id, 'failed', { reason: 'executor_error' }, at)
+    return { ok: true, kind: 'refused', reason: 'executor_error', action: settled ?? action }
+  }
   const settled = await markResult(
     ctx.sql,
     action.id,
@@ -100,16 +107,20 @@ export async function decideAction(
   const current = await getAction(ctx.sql, actionId)
   if (!current) return { ok: false, reason: 'unknown_action' }
   if (current.status !== 'pending') return { ok: false, reason: 'not_pending' }
+  // A decision is an act with an author, including a rejection: the audit row
+  // must name who made it.
+  if (!approver || !approver.id) return { ok: false, reason: 'approval_requires_human' }
+  // A read never needed a human, so approving one would re-run an action that
+  // may already have run. Only actions that were held may be released.
+  if (!requiresApproval(current.risk)) return { ok: false, reason: 'approval_not_required' }
 
   const at = ctx.now().toISOString()
 
   if (decision === 'reject') {
-    const decided = await markDecision(ctx.sql, actionId, 'rejected', approver?.login ?? 'unknown', at)
+    const decided = await markDecision(ctx.sql, actionId, 'rejected', approver.login, at)
     if (!decided) return { ok: false, reason: 'not_pending' }
     return { ok: true, kind: 'refused', reason: 'rejected', action: decided }
   }
-
-  if (!approver || !approver.id) return { ok: false, reason: 'approval_requires_human' }
 
   const decided = await markDecision(ctx.sql, actionId, 'approved', approver.login, at)
   if (!decided) return { ok: false, reason: 'not_pending' }
@@ -120,7 +131,16 @@ export async function decideAction(
     return { ok: true, kind: 'refused', reason: 'executor_not_implemented', action: settled ?? decided }
   }
 
-  const result = await executor({ spec: findSpec(decided.integrationId)!, scopeId: decided.action, payload: decided.payload, now: at })
+  const spec = findSpec(decided.integrationId)
+  if (!spec) return { ok: false, reason: 'unknown_integration' }
+
+  let result: ExecutorResult
+  try {
+    result = await executor({ spec, scopeId: decided.action, payload: decided.payload, now: at })
+  } catch {
+    const settled = await markResult(ctx.sql, actionId, 'failed', { reason: 'executor_error' }, at)
+    return { ok: true, kind: 'refused', reason: 'executor_error', action: settled ?? decided }
+  }
   const settled = await markResult(
     ctx.sql,
     actionId,

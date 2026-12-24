@@ -27,5 +27,11 @@ export function liveDeps(): RouteDeps {
 /** Reads one path segment the way the rest of the API does: from the URL itself. */
 export function pathParam(req: Request, pattern: RegExp): string | null {
   const match = pattern.exec(new URL(req.url).pathname)
-  return match ? decodeURIComponent(match[1]) : null
+  if (!match) return null
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    // A broken percent-escape is a bad request, not a server error.
+    return null
+  }
 }

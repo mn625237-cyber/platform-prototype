@@ -11,6 +11,8 @@ export const config = { runtime: 'nodejs' as const }
 
 const RISKS: readonly Risk[] = ['read', 'write', 'deploy', 'secret']
 const MAX_PAYLOAD_CHARS = 4000
+/** Refused before the body is read: a JSON parse of an unbounded upload is the denial. */
+const MAX_BODY_BYTES = 8192
 
 type ActionBody = { scopeId?: unknown; risk?: unknown; payload?: unknown; actor?: unknown }
 
@@ -48,6 +50,11 @@ export async function handleActionRequest(req: Request, deps: RouteDeps): Promis
   const spec = findSpec(id)
   if (!spec) return notFound('Unknown integration')
 
+  const declaredLength = Number(req.headers.get('content-length') ?? 0)
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+    return json({ error: 'payload_too_large' }, { status: 413 })
+  }
+
   const body = await readJson<ActionBody>(req)
   if (!body || typeof body.scopeId !== 'string') return badRequest('Missing scope')
   if (typeof body.risk !== 'string' || !RISKS.includes(body.risk as Risk)) return badRequest('Unknown risk')
@@ -62,7 +69,7 @@ export async function handleActionRequest(req: Request, deps: RouteDeps): Promis
         scopeId: body.scopeId,
         risk: body.risk as Risk,
         actor: body.actor === 'agent' ? 'agent' : 'user',
-        requestedBy: String(session.sub),
+        requestedBy: session.sub,
         payload: body.payload ?? null,
       },
     )

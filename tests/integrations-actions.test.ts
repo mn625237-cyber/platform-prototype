@@ -10,6 +10,8 @@ import type { SqlLike } from '../api/_lib/integrations/store.ts'
  */
 
 const NOW = '2026-01-01T00:00:00.000Z'
+const USER_UUID = '11111111-1111-4111-8111-111111111111'
+const GITHUB_ID = 7
 
 type Row = {
   id: string
@@ -41,7 +43,7 @@ function fakeDb() {
         risk: String(risk),
         status: 'pending',
         actor: String(actor),
-        requested_by: requestedBy === null ? null : String(requestedBy),
+        requested_by: requestedBy === null ? null : GITHUB_ID === Number(requestedBy) ? USER_UUID : null,
         decided_by: null,
         payload: JSON.parse(String(payload)),
         result: null,
@@ -116,7 +118,7 @@ test('a write request waits for approval and executes nothing', async () => {
   if (outcome.kind === 'pending') {
     assert.equal(outcome.action.status, 'pending')
     assert.equal(outcome.action.actor, 'agent')
-    assert.equal(outcome.action.requestedBy, '7')
+    assert.equal(outcome.action.requestedBy, USER_UUID, 'the GitHub id is resolved to the user row')
     assert.deepEqual(outcome.action.payload, { branch: 'x' })
   }
 })
@@ -265,4 +267,94 @@ test('the gate ships with no executor at all in this phase', async () => {
   const outcome = await requestAction(ctx(), { ...readScope, actor: 'agent', requestedBy: null, payload: null })
   assert.ok(outcome.ok)
   assert.equal(outcome.kind, 'refused')
+})
+
+test('a GitHub id with no user row records a null requester instead of failing the insert', async () => {
+  const { db, ctx: context } = withDb()
+  const outcome = await requestAction(context, {
+    ...writeScope,
+    actor: 'agent',
+    requestedBy: 999999,
+    payload: null,
+  })
+  assert.ok(outcome.ok && outcome.kind === 'pending')
+  assert.equal(db.rows[0].requested_by, null)
+})
+
+test('an executor that throws is recorded as a failure, not left pending', async () => {
+  const { db, ctx: context } = withDb({
+    'contents:write': async () => {
+      throw new Error('provider exploded')
+    },
+  })
+  const requested = await requestAction(context, { ...writeScope, actor: 'agent', requestedBy: GITHUB_ID, payload: null })
+  const actionId = requested.ok && requested.kind === 'pending' ? requested.action.id : ''
+  const decided = await decideAction(context, actionId, 'approve', { id: 'u1', login: 'mn625237-cyber' })
+  assert.ok(decided.ok)
+  assert.equal(decided.kind, 'refused')
+  if (decided.kind === 'refused') assert.equal(decided.reason, 'executor_error')
+  assert.equal(db.rows[0].status, 'failed')
+  assert.deepEqual(db.rows[0].result, { reason: 'executor_error' })
+})
+
+test('approving a read is refused: a read never needed a human, and re-running one is not an approval', async () => {
+  let calls = 0
+  const { db, ctx: context } = withDb({
+    'deployments:read': async () => {
+      calls += 1
+      return { ok: true, detail: 'ok' }
+    },
+  })
+  // Force a stuck read row, as if the process died between the call and the write.
+  db.rows.push({
+    id: 'stuck-read',
+    integration_id: 'vercel',
+    action: 'deployments:read',
+    risk: 'read',
+    status: 'pending',
+    actor: 'agent',
+    requested_by: null,
+    decided_by: null,
+    payload: null,
+    result: null,
+    created_at: NOW,
+    decided_at: null,
+    executed_at: null,
+  })
+  const decided = await decideAction(context, 'stuck-read', 'approve', { id: 'u1', login: 'mn' })
+  assert.equal(decided.ok, false)
+  if (!decided.ok) assert.equal(decided.reason, 'approval_not_required')
+  assert.equal(calls, 0)
+  assert.equal(db.rows[0].status, 'pending')
+})
+
+test('a rejection without an identified human is refused, because the audit row needs an author', async () => {
+  const { ctx: context } = withDb()
+  const requested = await requestAction(context, { ...writeScope, actor: 'agent', requestedBy: GITHUB_ID, payload: null })
+  const actionId = requested.ok && requested.kind === 'pending' ? requested.action.id : ''
+  const decided = await decideAction(context, actionId, 'reject', null)
+  assert.equal(decided.ok, false)
+  if (!decided.ok) assert.equal(decided.reason, 'approval_requires_human')
+})
+
+test('a held action whose integration left the catalog is refused, not crashed on', async () => {
+  const { db, ctx: context } = withDb({ 'contents:write': async () => ({ ok: true, detail: 'pushed' }) })
+  db.rows.push({
+    id: 'orphan',
+    integration_id: 'aws',
+    action: 'contents:write',
+    risk: 'write',
+    status: 'pending',
+    actor: 'agent',
+    requested_by: null,
+    decided_by: null,
+    payload: null,
+    result: null,
+    created_at: NOW,
+    decided_at: null,
+    executed_at: null,
+  })
+  const decided = await decideAction(context, 'orphan', 'approve', { id: 'u1', login: 'mn' })
+  assert.equal(decided.ok, false)
+  if (!decided.ok) assert.equal(decided.reason, 'unknown_integration')
 })
