@@ -36,6 +36,7 @@ import {
   addMessage,
 } from '../_lib/tasks.js'
 import { json, badRequest, unauthorized, serverError, originOk, readJson } from '../_lib/http.js'
+import { safeMessage } from '../_lib/redact.js'
 
 export const config = { runtime: 'nodejs' as const }
 
@@ -264,7 +265,9 @@ if (!originOk(req)) return badRequest('Invalid origin')
           )
         }
         // This path never reached `exec`, so `no_exec_call` is the honest proof.
-        const message = started.error instanceof Error ? started.error.message : 'تعذّر بدء الوكيل.'
+        // The launch error is an SDK message: it can quote a request URL or a
+        // connection string, and it is both stored and returned here.
+        const message = safeMessage(started.error, 'تعذّر بدء الوكيل.')
         const finished = await markTerminalTask({
           taskId,
           target: 'failed',
@@ -371,6 +374,6 @@ if (!originOk(req)) return badRequest('Invalid origin')
       return json({ taskId, status: finalStatus, mode, error: msg }, { status: 502 })
     }
   } catch (e) {
-    return serverError(e instanceof Error ? e.message : 'Task creation failed')
+    return serverError(safeMessage(e, 'Task creation failed'))
   }
 }

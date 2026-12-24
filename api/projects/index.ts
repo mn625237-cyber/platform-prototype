@@ -3,13 +3,14 @@ import { isGitHubAuthError, listUserRepos, type RepoSummary } from '../_lib/gith
 import { getSql } from '../_lib/db.js'
 import { findProjectRow, indexProjectRows } from '../_lib/project-index.js'
 import { json, unauthorized, serverError } from '../_lib/http.js'
+import { safeMessage } from '../_lib/redact.js'
 
 async function loadUserRepos(token: string): Promise<RepoSummary[] | Response> {
   try {
     return await listUserRepos(token)
   } catch (e) {
     if (isGitHubAuthError(e)) return reauthRequired()
-    return serverError(e instanceof Error ? e.message : 'Failed to list repositories')
+    return serverError(safeMessage(e, 'Failed to list repositories'))
   }
 }
 
@@ -57,6 +58,6 @@ const session = await getSessionFromRequest(req)
 
     return json({ projects })
   } catch (e) {
-    return serverError(e instanceof Error ? e.message : 'Failed to list projects')
+    return serverError(safeMessage(e, 'Failed to list projects'))
   }
 }
