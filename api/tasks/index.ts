@@ -35,7 +35,7 @@ import {
   getTaskForUser,
   addMessage,
 } from '../_lib/tasks.js'
-import { json, badRequest, unauthorized, serverError, originOk, readJson } from '../_lib/http.js'
+import { json, badRequest, unauthorized, serverError, originOkStrict, readJson } from '../_lib/http.js'
 
 export const config = { runtime: 'nodejs' as const }
 
@@ -50,7 +50,7 @@ type CreateBody = {
 }
 
 export async function POST(req: Request): Promise<Response> {
-if (!originOk(req)) return badRequest('Invalid origin')
+if (!originOkStrict(req)) return badRequest('Invalid origin')
   const session = await getSessionFromRequest(req)
   if (!session) return unauthorized()
 

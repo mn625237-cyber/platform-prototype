@@ -32,6 +32,8 @@ export function methodNotAllowed(allow: string): Response {
   })
 }
 
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+
 export function originOk(req: Request): boolean {
   const origin = req.headers.get('origin')
   const host = req.headers.get('host')
@@ -42,6 +44,21 @@ export function originOk(req: Request): boolean {
   } catch {
     return false
   }
+}
+
+/**
+ * The same check, closed rather than open: a state-changing request must carry an
+ * `Origin` that matches `Host`.
+ *
+ * `originOk` lets a missing `Origin` through, which is fine for reads. A browser
+ * always sends the header on a non-GET fetch, so for cookie-authenticated writes
+ * its absence is either a client that should be fixed or a request that never
+ * came from the app.
+ */
+export function originOkStrict(req: Request): boolean {
+  if (!req.headers.get('host')) return false
+  if (!req.headers.get('origin')) return SAFE_METHODS.has(req.method.toUpperCase())
+  return originOk(req)
 }
 
 export async function readJson<T>(req: Request): Promise<T | null> {
