@@ -9,6 +9,7 @@ import {
   updateTaskStatus,
 } from '../../_lib/tasks.js'
 import { redactSecrets } from '../../_lib/redact.js'
+import { safeMessage } from '../../_lib/redact.js'
 import { classifyAgentResult } from '../../_lib/agent-result.js'
 import { buildRunFailure } from '../../_lib/agent-diagnostics.js'
 import { runExitProof } from '../../_lib/run-exit.js'
@@ -795,6 +796,6 @@ const session = await getSessionFromRequest(req)
       })),
     })
   } catch (e) {
-    return serverError(e instanceof Error ? e.message : 'Task fetch failed')
+    return serverError(safeMessage(e, 'Task fetch failed'))
   }
 }

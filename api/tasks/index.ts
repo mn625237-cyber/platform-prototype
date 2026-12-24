@@ -36,6 +36,7 @@ import {
   addMessage,
 } from '../_lib/tasks.js'
 import { json, badRequest, unauthorized, serverError, originOk, readJson } from '../_lib/http.js'
+import { safeMessage } from '../_lib/redact.js'
 
 export const config = { runtime: 'nodejs' as const }
 
@@ -371,6 +372,6 @@ if (!originOk(req)) return badRequest('Invalid origin')
       return json({ taskId, status: finalStatus, mode, error: msg }, { status: 502 })
     }
   } catch (e) {
-    return serverError(e instanceof Error ? e.message : 'Task creation failed')
+    return serverError(safeMessage(e, 'Task creation failed'))
   }
 }
