@@ -1,16 +1,28 @@
 import { getSessionFromRequest, reauthRequired } from '../../_lib/auth.js'
 import { isGitHubAuthError, listUserRepos, type RepoSummary } from '../../_lib/github.js'
 import { getSql } from '../../_lib/db.js'
-import { createProjectSandbox } from '../../_lib/sandbox.js'
-import { json, badRequest, unauthorized, serverError, originOk } from '../../_lib/http.js'
+import { createProjectSandbox, runShellCapture } from '../../_lib/sandbox.js'
+import { json, badRequest, unauthorized, originOkStrict } from '../../_lib/http.js'
+import { redactSecrets, redactValue } from '../../_lib/redact.js'
+import { clonePaths, isSafeRepoFullName, provisionRepository } from '../../_lib/git-credential.js'
+import { secureWrite, type SecureFileChannel } from '../../_lib/sandbox-files.js'
 import crypto from 'node:crypto'
+
+/**
+ * Every message that leaves this route goes through the one redactor, with the
+ * user's token among the known secrets, so an SDK or Octokit message that echoes
+ * the credential can never reach the client.
+ */
+function safeFailure(status: number, message: string, secrets: Array<string | undefined>): Response {
+  return json(redactValue({ error: redactSecrets(message, secrets), status }, secrets), { status })
+}
 
 async function loadUserRepos(token: string): Promise<RepoSummary[] | Response> {
   try {
     return await listUserRepos(token)
   } catch (e) {
     if (isGitHubAuthError(e)) return reauthRequired()
-    return serverError(e instanceof Error ? e.message : 'Failed to list repositories')
+    return safeFailure(502, e instanceof Error ? e.message : 'Failed to list repositories', [token])
   }
 }
 
@@ -24,7 +36,7 @@ function projectIdToRepoId(id: string): number | null {
 }
 
 export async function POST(req: Request): Promise<Response> {
-if (!originOk(req)) return badRequest('Invalid origin')
+  if (!originOkStrict(req)) return badRequest('Invalid origin')
   const session = await getSessionFromRequest(req)
   if (!session) return unauthorized()
 
@@ -51,43 +63,55 @@ if (!originOk(req)) return badRequest('Invalid origin')
     `) as { id: string }[]
     const userId = userRows[0].id
 
+    const directory = '/workspaces/repo'
+    // Validate before allocating anything: an unsupported name never reaches a shell.
+    if (!isSafeRepoFullName(repo.full_name)) {
+      return badRequest('Unsupported repository name')
+    }
+
     const sandboxName = `proj-${repoId}-${crypto.randomBytes(6).toString('hex')}`
     const sandbox = await createProjectSandbox({ name: sandboxName, vcpus: 2 })
 
-    const directory = '/workspaces/repo'
-    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo.full_name)) {
-      return badRequest('Unsupported repository name')
+    const secretList = [session.gh_token, process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY]
+    // The credential reaches the sandbox through the filesystem API only, so it is
+    // never an argument, a URL or a stream. This assignment is the compile-time
+    // proof of the assumption: the installed SDK must keep a write call that takes
+    // a `mode`, plus `chmod` and `stat`, or `typecheck:api` fails here.
+    const channel: SecureFileChannel = sandbox
+    // The same assumption is re-checked at runtime, because shipped JavaScript can
+    // disagree with its own declarations.
+    if (
+      typeof channel.writeFiles !== 'function' ||
+      typeof channel.fs?.chmod !== 'function' ||
+      typeof channel.fs?.stat !== 'function'
+    ) {
+      return safeFailure(
+        503,
+        'credential transport unavailable: refusing to clone without verifiable file permissions',
+        secretList,
+      )
     }
-    const cloneUrl = `https://x-access-token:${session.gh_token}@github.com/${repo.full_name}.git`
+
     const cleanRemote = `https://github.com/${repo.full_name}.git`
-    // The clone URL carries the user token; the token is removed again so the
-    // sandbox can neither push to the remote nor read the credential from .git/config.
-    const cloneScript = `set -e
-mkdir -p /workspaces
-if [ ! -d "${directory}/.git" ]; then
-  git clone "${cloneUrl}" "${directory}" 2>&1 | tail -5 || true
-fi
-if [ -d "${directory}/.git" ]; then
-  git -C "${directory}" remote set-url origin "${cleanRemote}" >/dev/null 2>&1 || true
-  git -C "${directory}" config --local --unset-all credential.helper >/dev/null 2>&1 || true
-fi
-echo "---"
-git -C "${directory}" remote get-url origin 2>&1 || true
-echo "---"
-ls -la "${directory}" 2>&1 | head -5
-echo "---"
-git -C "${directory}" rev-parse --abbrev-ref HEAD 2>&1 || true
-`
-    let cloneStatus = 'unknown'
-    try {
-      const cmd = await sandbox.runCommand({
-        cmd: 'sh',
-        args: ['-c', cloneScript],
-      })
-      const stdout = await (cmd as unknown as { stdout: () => Promise<string> }).stdout()
-      cloneStatus = stdout.slice(0, 500)
-    } catch (e) {
-      cloneStatus = e instanceof Error ? e.message : 'clone failed'
+    const paths = clonePaths(crypto.randomBytes(8).toString('hex'))
+    const outcome = await provisionRepository(
+      {
+        writeSecureFile: (target, content, mode) => secureWrite(channel, target, content, mode),
+        runShell: (script) => runShellCapture(sandbox, script),
+      },
+      {
+        directory,
+        repoFullName: repo.full_name,
+        cleanRemote,
+        token: session.gh_token,
+        paths,
+      },
+    )
+
+    // Nothing below the `refused` branch runs for an unproven clone or scrub: the
+    // project row is written only for a result that was actually verified.
+    if (outcome.kind === 'refused') {
+      return safeFailure(outcome.status, outcome.message, secretList)
     }
 
     await sql`
@@ -107,9 +131,19 @@ git -C "${directory}" rev-parse --abbrev-ref HEAD 2>&1 || true
       directory,
       // A session id only exists after the agent actually runs; nothing is invented here.
       opencodeSessionId: null,
-      clonePreview: cloneStatus,
+      // A boolean pair proven by exit code + HEAD resolution + a scrub verdict.
+      cloned: true,
+      credentialsScrubbed: true,
+      // A short commit proves which tree is on disk; an empty repository has none.
+      headCommit: outcome.headCommit,
+      emptyRepository: outcome.unborn,
+      cloneDetail: redactSecrets(outcome.detail, secretList).slice(0, 300),
     })
   } catch (e) {
-    return serverError(e instanceof Error ? e.message : 'Provision failed')
+    return safeFailure(
+      502,
+      e instanceof Error ? e.message : 'Provision failed',
+      [session.gh_token, process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY],
+    )
   }
 }

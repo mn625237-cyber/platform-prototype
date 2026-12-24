@@ -32,6 +32,8 @@ export function methodNotAllowed(allow: string): Response {
   })
 }
 
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+
 export function originOk(req: Request): boolean {
   const origin = req.headers.get('origin')
   const host = req.headers.get('host')
@@ -39,6 +41,42 @@ export function originOk(req: Request): boolean {
   try {
     const u = new URL(origin)
     return u.host === host
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The origin this request was addressed to, as the deployment sees it.
+ * `x-forwarded-proto` is what the platform sets in front of the function; without
+ * it the deployment is assumed to be HTTPS.
+ */
+export function expectedOrigin(req: Request): string | null {
+  const host = req.headers.get('host')
+  if (!host) return null
+  const forwarded = req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
+  const proto = forwarded === 'http' ? 'http' : 'https'
+  try {
+    return new URL(`${proto}://${host}`).origin
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Full-origin comparison for state-changing requests: scheme, host and port.
+ *
+ * A missing `Origin` is only accepted for safe methods, `http` on an `https`
+ * deployment is a mismatch even on the same host, and a different port is a
+ * different origin. `originOk` stays permissive for reads.
+ */
+export function originOkStrict(req: Request): boolean {
+  const expected = expectedOrigin(req)
+  if (!expected) return false
+  const origin = req.headers.get('origin')
+  if (!origin) return SAFE_METHODS.has(req.method.toUpperCase())
+  try {
+    return new URL(origin).origin === expected
   } catch {
     return false
   }
