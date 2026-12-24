@@ -52,7 +52,7 @@ const GITHUB: IntegrationSpec = {
 const VERCEL: IntegrationSpec = {
   id: 'vercel',
   label: 'Vercel',
-  summary: 'قراءة عمليات النشر والمعاينات وحالة البناء والسجلات لمشروع واحد.',
+  summary: 'قراءة عمليات النشر والسجلات، وكتابات محدودة (إلغاء نشر، إنشاء نشر، ترقية) لا تُنفَّذ إلا بموافقة.',
   authKind: 'oauth_mcp',
   availability: 'needs_consent',
   docsUrl: 'https://vercel.com/docs/mcp/vercel-mcp',
@@ -61,14 +61,18 @@ const VERCEL: IntegrationSpec = {
     { id: 'deployments:read', risk: 'read', label: 'قراءة عمليات النشر' },
     { id: 'previews:read', risk: 'read', label: 'قراءة المعاينات' },
     { id: 'build-logs:read', risk: 'read', label: 'قراءة سجلات البناء' },
+    { id: 'env:read', risk: 'read', label: 'قراءة متغيرات البيئة (أسماء فقط)' },
+    { id: 'deployments:cancel', risk: 'write', label: 'إلغاء نشر' },
+    { id: 'deployments:create', risk: 'deploy', label: 'إنشاء نشر' },
+    { id: 'projects:promote', risk: 'deploy', label: 'ترقية نشر إلى الإنتاج' },
   ],
-  forbidden: ['deploy:production', 'promote', 'env:write', 'deployments:delete'],
+  forbidden: ['env:write', 'deployments:delete', 'domains:write', 'secrets:read'],
 }
 
 const NEON: IntegrationSpec = {
   id: 'neon',
   label: 'Neon',
-  summary: 'قراءة مخطط قاعدة البيانات ومعلومات التشخيص فقط، بلا كتابة ولا هجرة.',
+  summary: 'قراءة المشاريع والفروع والمخطط، وكتابة محصورة بإنشاء فرع أو تعديل صريح يوافق عليه المستخدم.',
   authKind: 'oauth_mcp',
   availability: 'not_implemented',
   docsUrl: 'https://neon.com/docs/ai/neon-mcp-server',
@@ -76,8 +80,11 @@ const NEON: IntegrationSpec = {
   scopes: [
     { id: 'schema:read', risk: 'read', label: 'قراءة المخطط' },
     { id: 'diagnostics:read', risk: 'read', label: 'قراءة التشخيص' },
+    { id: 'sql:read', risk: 'read', label: 'تنفيذ استعلام قراءة فقط' },
+    { id: 'branches:create', risk: 'write', label: 'إنشاء فرع قاعدة بيانات' },
+    { id: 'sql:write', risk: 'deploy', label: 'تنفيذ تعديل على المخطط أو البيانات' },
   ],
-  forbidden: ['sql:write', 'migrations:apply', 'branch:delete'],
+  forbidden: ['migrations:apply', 'branch:delete', 'roles:write'],
 }
 
 const SPECS: readonly IntegrationSpec[] = [GITHUB, VERCEL, NEON]
