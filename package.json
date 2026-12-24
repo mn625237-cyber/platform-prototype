@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test": "node --test --experimental-strip-types tests/*.test.ts",
+    "test": "node --import ./tests/ts-resolve.mjs --test --experimental-strip-types tests/*.test.ts",
     "typecheck:api": "tsc -p tsconfig.api.json"
   },
   "dependencies": {
