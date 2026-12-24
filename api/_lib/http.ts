@@ -54,13 +54,35 @@ export function originOk(req: Request): boolean {
 export function expectedOrigin(req: Request): string | null {
   const host = req.headers.get('host')
   if (!host) return null
-  const forwarded = req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
-  const proto = forwarded === 'http' ? 'http' : 'https'
+  const proto = forwardedProto(req)
+  if (!proto) return null
   try {
     return new URL(`${proto}://${host}`).origin
   } catch {
     return null
   }
+}
+
+/**
+ * The scheme the deployment terminated, from `x-forwarded-proto`.
+ *
+ * Vercel sets this header itself, so a client cannot choose the scheme of a
+ * request that reaches the function. When the value is a chain, an `https` entry
+ * wins: a forged `http` can then only make the caller's own request fail, never
+ * downgrade the comparison. A chain that is neither `http` nor `https` is
+ * unreadable and refuses the request instead of guessing.
+ */
+function forwardedProto(req: Request): 'http' | 'https' | null {
+  const raw = req.headers.get('x-forwarded-proto')
+  if (!raw) return 'https'
+  const values = raw
+    .split(',')
+    .map((value) => value.trim().toLowerCase())
+    .filter((value) => value.length > 0)
+  if (values.length === 0) return 'https'
+  if (values.includes('https')) return 'https'
+  if (values.every((value) => value === 'http')) return 'http'
+  return null
 }
 
 /**
