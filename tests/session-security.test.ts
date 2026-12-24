@@ -213,3 +213,71 @@ test('every auth route is wired to the encrypted session', () => {
     assert.equal(source.includes('jwtDecode'), false, name)
   }
 })
+
+/** A legacy cookie minted `ageDays` ago with the original 30-day lifetime. */
+async function legacyTokenAged(ageDays: number, secret = SECRET): Promise<string> {
+  const issued = Math.floor(Date.now() / 1000) - Math.round(ageDays * 24 * 60 * 60)
+  return await new SignJWT({ sub: '5', login: 'octo', gh_token: TOKEN })
+    .setProtectedHeader({ alg: 'HS256' })
+    .setSubject('5')
+    .setIssuedAt(issued)
+    .setExpirationTime(issued + 30 * 24 * 60 * 60)
+    .sign(new TextEncoder().encode(secret))
+}
+
+test('a readable legacy cookie stops working after one session lifetime', async () => {
+  // The old lifetime was 30 days, so `exp` alone would keep a readable credential
+  // alive for a month after this deploy. The age bound is what ends it.
+  const fresh = await legacyTokenAged(2)
+  assert.equal((await verifySession(fresh))?.gh_token, TOKEN, 'a recent cookie still migrates')
+
+  const stale = await legacyTokenAged(10)
+  assert.equal(await verifySession(stale), null, 'a 10-day-old readable cookie is refused')
+
+  const ancient = await legacyTokenAged(29)
+  assert.equal(await verifySession(ancient), null)
+})
+
+test('the age bound applies to a legacy cookie signed with the retired secret too', async () => {
+  process.env.SESSION_SECRET_PREVIOUS = OLD
+  try {
+    assert.equal((await verifySession(await legacyTokenAged(1, OLD)))?.login, 'octo')
+    assert.equal(await verifySession(await legacyTokenAged(12, OLD)), null)
+  } finally {
+    delete process.env.SESSION_SECRET_PREVIOUS
+  }
+})
+
+test('an encrypted session lives exactly one week and is not extra-bounded', async () => {
+  const jwt = await signSession({ sub: 7, login: 'octo', gh_token: TOKEN })
+  const sixDays = await signSession({ sub: 7, login: 'octo', gh_token: TOKEN }, { ttlSeconds: 6 * 24 * 60 * 60 })
+  assert.equal((await verifySession(sixDays))?.sub, 7)
+  assert.equal((await verifySession(jwt))?.sub, 7)
+  assert.equal(SESSION_TTL_SECONDS, 7 * 24 * 60 * 60)
+  // The bound is a week, so a token minted with a longer life is still rejected
+  // by the legacy age rule but a JWE's own `exp` is what governs it.
+  const longLived = await signSession({ sub: 7, login: 'octo', gh_token: TOKEN }, { ttlSeconds: 30 * 24 * 60 * 60 })
+  assert.equal((await verifySession(longLived))?.sub, 7, 'a JWE is governed by its exp, not by token age')
+})
+
+test('SESSION_NOT_BEFORE is disabled by a value that is not a positive number', async () => {
+  const legacy = await legacyToken()
+  for (const value of ['', '0', 'abc', 'NaN', '-5']) {
+    process.env.SESSION_NOT_BEFORE = value
+    assert.equal((await verifySession(legacy))?.login, 'octo', `value=${value}`)
+  }
+  const now = Math.floor(Date.now() / 1000)
+  process.env.SESSION_NOT_BEFORE = String(now + 60)
+  assert.equal(await verifySession(legacy), null, 'a floor in the future revokes everything issued before it')
+  process.env.SESSION_NOT_BEFORE = String(now - 60)
+  assert.equal((await verifySession(legacy))?.login, 'octo', 'a floor in the past revokes nothing new')
+  delete process.env.SESSION_NOT_BEFORE
+})
+
+test('rotation accepts the retired key but only signs with the current one', async () => {
+  const source = readFileSync(new URL('../api/_lib/auth.ts', import.meta.url), 'utf8')
+  // Decryption candidates in order, signing from `currentSecret()` only.
+  assert.match(source, /return previous && previous\.length >= 32 && previous !== current \? \[current, previous\] : \[current\]/)
+  assert.match(source, /\.encrypt\(encryptionKey\(currentSecret\(\)\)\)/)
+  assert.match(source, /maxTokenAge: SESSION_TTL_SECONDS/)
+})

@@ -128,14 +128,20 @@ export async function verifySession(token: string): Promise<SessionPayload | nul
   }
 
   // Migration path: cookies issued before this change are HS256 JWTs whose
-  // payload is readable. They stay valid until `exp` or `SESSION_NOT_BEFORE`,
-  // and `readSession` re-issues them encrypted on the next request.
+  // payload is readable. They were minted with a 30-day lifetime, so `exp` alone
+  // would keep a readable credential alive for a month after this deploy; the
+  // age bound is what actually ends the migration. A legacy cookie older than one
+  // session lifetime is refused and the user logs in again, while a recent one is
+  // upgraded in place by `readSession`.
   for (const secret of secrets) {
     try {
-      const { payload } = await jwtVerify(token, signingKey(secret), { algorithms: [LEGACY_ALG] })
+      const { payload } = await jwtVerify(token, signingKey(secret), {
+        algorithms: [LEGACY_ALG],
+        maxTokenAge: SESSION_TTL_SECONDS,
+      })
       return readClaims(payload as Record<string, unknown>, true)
     } catch {
-      // Next candidate.
+      // Wrong key, or too old to migrate: next candidate.
     }
   }
   return null
