@@ -16,6 +16,7 @@ import {
 import { redactSecrets, redactValue } from '../api/_lib/redact.ts'
 
 const route = readFileSync(new URL('../api/projects/[id]/provision.ts', import.meta.url), 'utf8')
+const channel = readFileSync(new URL('../api/_lib/sandbox-files.ts', import.meta.url), 'utf8')
 const TOKEN = 'gho_testtoken0123456789abcdefghij'
 const paths = clonePaths('abc123')
 const secrets = [TOKEN]
@@ -295,6 +296,139 @@ test('a scrub that throws is an unconfirmed scrub', async () => {
   assert.equal(outcome.stage, 'cleanup')
 })
 
+test('the private directory is proven before anything is written into it', async () => {
+  const { deps, recorded } = fakeDeps({ dirMode: '755' })
+  const outcome = await provisionRepository(deps, input)
+  assert.equal(outcome.kind, 'refused')
+  assert.equal(recorded.writes.length, 0, 'no credential is written into an unproven directory')
+  assert.match(recorded.scripts[0], /dir_mode=/)
+  // The directory step both removes a leftover path and reports the mode it got,
+  // so a stale or symlinked directory cannot be inherited from a previous attempt.
+  assert.match(recorded.scripts[0], /rm -rf /)
+  assert.match(recorded.scripts[0], /mkdir -m 700 /)
+  assert.match(recorded.scripts[0], /stat -c %a /)
+})
+
+test('an unconfirmed scrub outranks a directory that could not be made private', async () => {
+  const { deps, recorded } = fakeDeps({ dirMode: '755', scrub: 'scrubbed=no\n' })
+  const outcome = await provisionRepository(deps, input)
+  assert.equal(outcome.kind, 'refused')
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.stage, 'cleanup')
+  assert.equal(outcome.status, 500)
+  assert.match(outcome.message, /may still hold the credential/)
+  // The earlier permission verdict is not what the caller sees.
+  assert.doesNotMatch(outcome.message, /^refusing to store/)
+  assert.equal(recorded.scripts.some((script) => script.includes('scrubbed=')), true)
+})
+
+test('an unconfirmed scrub outranks a failed credential write', async () => {
+  const { deps } = fakeDeps({
+    writeResult: (path, mode) => (mode === 0o600 ? { ok: false, mode: 0o644 } : { ok: true, mode }),
+    scrub: 'scrubbed=no\n',
+  })
+  const outcome = await provisionRepository(deps, input)
+  assert.equal(outcome.kind, 'refused')
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.stage, 'cleanup')
+  assert.equal(outcome.status, 500)
+  assert.match(outcome.message, /the credential could not be written with a verified mode/)
+})
+
+test('an unconfirmed scrub outranks a failed helper write', async () => {
+  const { deps } = fakeDeps({
+    writeResult: (path, mode) => (mode === 0o700 ? { ok: false, mode: null } : { ok: true, mode }),
+    scrub: 'scrubbed=no\n',
+  })
+  const outcome = await provisionRepository(deps, input)
+  assert.equal(outcome.kind, 'refused')
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.stage, 'cleanup')
+  assert.equal(outcome.status, 500)
+  assert.match(outcome.message, /the helper could not be written with a verified mode/)
+})
+
+test('a scrub that reports yes without exiting zero is not a confirmation', async () => {
+  const { deps } = fakeDeps({
+    writeResult: () => ({ ok: false, mode: 0o644 }),
+  })
+  const halfCleanup: ProvisionDeps = {
+    writeSecureFile: deps.writeSecureFile,
+    runShell: async (script) => {
+      if (script.includes('scrubbed=')) return { exitCode: 1, stdout: 'scrubbed=yes\n', stderr: '' }
+      return deps.runShell(script)
+    },
+  }
+  const outcome = await provisionRepository(halfCleanup, input)
+  assert.equal(outcome.kind, 'refused')
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.stage, 'cleanup')
+  assert.equal(outcome.status, 500)
+})
+
+test('a throw before the credential is written still ends in the scrub verdict', async () => {
+  const { deps } = fakeDeps({})
+  const throwing: ProvisionDeps = {
+    writeSecureFile: deps.writeSecureFile,
+    runShell: async (script) => {
+      if (script.includes('dir_mode=')) throw new Error('transport down')
+      return deps.runShell(script)
+    },
+  }
+  const outcome = await provisionRepository(throwing, input)
+  assert.equal(outcome.kind, 'refused')
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.stage, 'clone')
+  assert.equal(outcome.status, 502)
+  assert.match(outcome.message, /confirmed clean/)
+})
+
+test('a throw with an unconfirmed scrub is reported as an unconfirmed cleanup', async () => {
+  const { deps } = fakeDeps({})
+  let calls = 0
+  const throwing: ProvisionDeps = {
+    writeSecureFile: deps.writeSecureFile,
+    runShell: async (script) => {
+      calls += 1
+      if (script.includes('dir_mode=') || script.includes('scrubbed=')) {
+        throw new Error('transport down')
+      }
+      return deps.runShell(script)
+    },
+  }
+  const outcome = await provisionRepository(throwing, input)
+  assert.equal(outcome.kind, 'refused')
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.stage, 'cleanup')
+  assert.equal(outcome.status, 500)
+  assert.equal(calls, 2)
+})
+
+test('no unconfirmed cleanup can produce a provisioned outcome', async () => {
+  const failures = [
+    fakeDeps({ dirMode: '755', scrub: 'scrubbed=no\n' }),
+    fakeDeps({ writeResult: (_p, mode) => ({ ok: mode !== 0o600, mode }), scrub: 'scrubbed=no\n' }),
+    fakeDeps({ writeResult: (_p, mode) => ({ ok: mode !== 0o700, mode }), scrub: 'scrubbed=no\n' }),
+    fakeDeps({ scrub: 'scrubbed=no\n' }),
+  ]
+  for (const { deps } of failures) {
+    const outcome = await provisionRepository(deps, input)
+    assert.notEqual(outcome.kind, 'provisioned')
+    assert.equal(outcome.kind, 'refused')
+  }
+})
+
+test('the route neither inserts a project nor claims a scrub before the refusal check', () => {
+  const refusal = route.indexOf("if (outcome.kind === 'refused')")
+  const insert = route.indexOf('INSERT INTO projects')
+  const claim = route.indexOf('credentialsScrubbed: true')
+  assert.ok(refusal > 0, 'the refusal branch must exist')
+  assert.ok(refusal < insert, 'the refusal must precede the insert')
+  assert.ok(refusal < claim, 'the refusal must precede the scrub claim')
+  // One exit path only: no other place decides that a project is provisioned.
+  assert.equal(route.includes("kind === 'provisioned'"), false)
+})
+
 test('a failed clone still scrubs the credential', async () => {
   const { deps, recorded } = fakeDeps({
     clone: { stdout: clonedOutput({ clone_rc: '128', work_tree: 'no', head_ok: 'no' }), exitCode: 128 },
@@ -323,28 +457,33 @@ test('the route stores the credential in the sandbox filesystem only', () => {
   assert.doesNotMatch(route, /clonePreview/)
   assert.doesNotMatch(route, /serverError\(/)
   assert.doesNotMatch(route, /fs\.writeFile\(paths\.secretPath, session\.gh_token/)
-  assert.match(route, /writeSecureFile: \(target, content, mode\) => secureWrite\(sandbox, target, content, mode\)/)
+  assert.match(route, /writeSecureFile: \(target, content, mode\) => secureWrite\(channel, target, content, mode\)/)
   assert.match(route, /runShell: \(script\) => runShellCapture\(sandbox, script\)/)
   assert.match(route, /function safeFailure\(status: number, message: string, secrets/)
   assert.match(route, /credentialsScrubbed: true/)
 })
 
 test('the route fails closed when the safe channel is missing or unverifiable', () => {
-  assert.match(route, /typeof fs\.writeFile !== 'function'/)
-  assert.match(route, /typeof fs\.chmod !== 'function'/)
-  assert.match(route, /typeof fs\.stat !== 'function'/)
+  assert.match(route, /typeof channel\.writeFiles !== 'function'/)
+  assert.match(route, /typeof channel\.fs\?\.chmod !== 'function'/)
+  assert.match(route, /typeof channel\.fs\?\.stat !== 'function'/)
   assert.match(route, /credential transport unavailable/)
-  const guard = route.indexOf("typeof fs.writeFile !== 'function'")
+  const guard = route.indexOf("typeof channel.writeFiles !== 'function'")
   const flow = route.indexOf('await provisionRepository(')
   assert.ok(guard > 0 && guard < flow, 'the guard runs before any write or clone')
+  // The SDK shape is bound at compile time, so a drift breaks typecheck:api.
+  assert.match(route, /const channel: SecureFileChannel = sandbox/)
 })
 
 test('the credential is created with its mode, not narrowed afterwards', () => {
-  // `writeFiles` takes a mode; the fallback writes and then verifies the result.
-  assert.match(route, /writeFiles\(\[\{ path, content, mode \}\]\)/)
-  assert.match(route, /const observed = stats\.mode & 0o777/)
-  assert.match(route, /return \{ ok: observed === mode, mode: observed \}/)
-  assert.equal(route.includes('chmodQuiet'), false, 'no silent chmod')
+  // The write helper lives in its own module so it can be exercised without an SDK.
+  assert.match(channel, /await channel\.writeFiles\(\[\{ path, content, mode \}\]\)/)
+  assert.match(channel, /const observed = \(await channel\.fs\.stat\(path\)\)\.mode & PERMISSION_BITS/)
+  assert.match(channel, /return \{ ok: observed === mode, mode: observed \}/)
+  assert.equal(channel.includes('chmodQuiet'), false, 'no silent chmod')
+  // The mode this module requires must exist in the SDK's own write descriptor.
+  assert.match(channel, /type SdkWriteMode = Pick<SdkWriteDescriptor, 'mode'>\['mode'\]/)
+  assert.equal(channel.includes('writeFile(path, content, mode)'), false, 'no assumed mode argument')
 })
 
 test('the route refuses a state-changing call without a matching Origin', () => {

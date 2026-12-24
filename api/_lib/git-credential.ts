@@ -222,6 +222,14 @@ function modeText(mode: number): string {
   return `0o${mode.toString(8)}`
 }
 
+type ProvisionInput = {
+  directory: string
+  repoFullName: string
+  cleanRemote: string
+  token: string
+  paths: ClonePaths
+}
+
 /**
  * The one path to a provisioned repository: an exclusive directory, a credential
  * and a helper with verified modes, a clone with proof, a scrub with proof. Any
@@ -230,102 +238,143 @@ function modeText(mode: number): string {
  */
 export async function provisionRepository(
   deps: ProvisionDeps,
-  input: { directory: string; repoFullName: string; cleanRemote: string; token: string; paths: ClonePaths },
+  input: ProvisionInput,
 ): Promise<ProvisionOutcome> {
   const { paths } = input
 
+  // `scrubbed=yes` alone is not a verdict: the script must also have exited zero,
+  // or an unreadable transport could report half a cleanup as success.
   const scrub = async (): Promise<boolean> => {
     try {
       const result = await deps.runShell(buildCleanupScript(paths))
-      return /scrubbed=yes/.test(result.stdout)
+      return result.exitCode === 0 && /(^|\n)scrubbed=yes(\n|$)/.test(result.stdout)
     } catch {
       return false
     }
   }
 
-  const refuseAfterScrub = async (outcome: ProvisionOutcome): Promise<ProvisionOutcome> => {
-    await scrub()
-    return outcome
-  }
+  /**
+   * An unconfirmed cleanup outranks whatever happened before it: a credential that
+   * may still sit in the sandbox is a worse state than a permission error, so the
+   * earlier verdict must never reach the caller instead of this one.
+   */
+  const cleanupRefusal = (cause: string): ProvisionOutcome => ({
+    kind: 'refused',
+    stage: 'cleanup',
+    status: 500,
+    message: `credential cleanup could not be confirmed after ${cause}; the project is not provisioned and the sandbox may still hold the credential`,
+  })
 
-  const dir = await deps.runShell(buildPrivateDirScript(paths))
-  if (!/dir_mode=700/.test(dir.stdout)) {
-    return await refuseAfterScrub({
-      kind: 'refused',
-      stage: 'permissions',
-      status: 503,
-      message: 'refusing to store a credential in a directory that could not be made private',
-    })
-  }
+  const refuseAfterScrub = async (
+    outcome: ProvisionOutcome,
+    cause: string,
+  ): Promise<ProvisionOutcome> => ((await scrub()) ? outcome : cleanupRefusal(cause))
 
-  const secretWritten = await deps.writeSecureFile(paths.secretPath, input.token, 0o600)
-  if (!secretWritten.ok) {
-    return await refuseAfterScrub({
-      kind: 'refused',
-      stage: 'permissions',
-      status: 503,
-      message: `refusing to clone: credential mode is ${secretWritten.mode === null ? 'unknown' : modeText(secretWritten.mode)} instead of ${modeText(0o600)}`,
-    })
-  }
+  const run = async (): Promise<ProvisionOutcome> => {
+    const dir = await deps.runShell(buildPrivateDirScript(paths))
+    if (!/dir_mode=700/.test(dir.stdout)) {
+      return await refuseAfterScrub(
+        {
+          kind: 'refused',
+          stage: 'permissions',
+          status: 503,
+          message: 'refusing to store a credential in a directory that could not be made private',
+        },
+        'the private directory could not be created',
+      )
+    }
 
-  const helperWritten = await deps.writeSecureFile(
-    paths.askpassPath,
-    buildAskpassScript(paths.secretPath),
-    0o700,
-  )
-  if (!helperWritten.ok) {
-    return await refuseAfterScrub({
-      kind: 'refused',
-      stage: 'permissions',
-      status: 503,
-      message: `refusing to clone: helper mode is ${helperWritten.mode === null ? 'unknown' : modeText(helperWritten.mode)} instead of ${modeText(0o700)}`,
-    })
-  }
+    const secretWritten = await deps.writeSecureFile(paths.secretPath, input.token, 0o600)
+    if (!secretWritten.ok) {
+      return await refuseAfterScrub(
+        {
+          kind: 'refused',
+          stage: 'permissions',
+          status: 503,
+          message: `refusing to clone: credential mode is ${secretWritten.mode === null ? 'unknown' : modeText(secretWritten.mode)} instead of ${modeText(0o600)}`,
+        },
+        'the credential could not be written with a verified mode',
+      )
+    }
 
-  let proof: CloneProof
-  try {
-    const cloned = await deps.runShell(
-      buildCloneScript({
-        directory: input.directory,
-        repoFullName: input.repoFullName,
-        cleanRemote: input.cleanRemote,
-        paths,
-      }),
+    const helperWritten = await deps.writeSecureFile(
+      paths.askpassPath,
+      buildAskpassScript(paths.secretPath),
+      0o700,
     )
-    proof = parseCloneOutput(cloned.stdout, cloned.exitCode)
+    if (!helperWritten.ok) {
+      return await refuseAfterScrub(
+        {
+          kind: 'refused',
+          stage: 'permissions',
+          status: 503,
+          message: `refusing to clone: helper mode is ${helperWritten.mode === null ? 'unknown' : modeText(helperWritten.mode)} instead of ${modeText(0o700)}`,
+        },
+        'the helper could not be written with a verified mode',
+      )
+    }
+
+    let proof: CloneProof
+    try {
+      const cloned = await deps.runShell(
+        buildCloneScript({
+          directory: input.directory,
+          repoFullName: input.repoFullName,
+          cleanRemote: input.cleanRemote,
+          paths,
+        }),
+      )
+      proof = parseCloneOutput(cloned.stdout, cloned.exitCode)
+    } catch {
+      proof = {
+        cloned: false,
+        exitCode: null,
+        reason: 'unreadable',
+        workTree: false,
+        headOk: false,
+        unborn: false,
+        headCommit: null,
+        detail: '',
+      }
+    }
+
+    // The scrub verdict outranks everything: a credential that may still exist is a
+    // worse state than a failed clone and must never be reported as provisioned.
+    if (!(await scrub())) {
+      return {
+        kind: 'refused',
+        stage: 'cleanup',
+        status: 500,
+        message: `credential cleanup could not be confirmed; the project is not provisioned${proof.detail ? ` (${proof.detail})` : ''}`,
+      }
+    }
+    if (!proof.cloned) {
+      return {
+        kind: 'refused',
+        stage: 'clone',
+        status: 502,
+        message: `repository clone failed (${proof.reason}); the project is not provisioned${proof.detail ? `: ${proof.detail}` : ''}`,
+      }
+    }
+
+    return { kind: 'provisioned', headCommit: proof.headCommit, unborn: proof.unborn, detail: proof.detail }
+  }
+
+  try {
+    return await run()
   } catch {
-    proof = {
-      cloned: false,
-      exitCode: null,
-      reason: 'unreadable',
-      workTree: false,
-      headOk: false,
-      unborn: false,
-      headCommit: null,
-      detail: '',
+    // An exception leaves the credential in an unknown state, so the scrub decides:
+    // a failed scrub is reported as an unconfirmed cleanup, never as a clone error.
+    if (await scrub()) {
+      return {
+        kind: 'refused',
+        stage: 'clone',
+        status: 502,
+        message: 'provisioning stopped unexpectedly, and the sandbox is confirmed clean; the project is not provisioned',
+      }
     }
+    return cleanupRefusal('an unexpected failure')
   }
-
-  // The scrub verdict outranks everything: a credential that may still exist is a
-  // worse state than a failed clone and must never be reported as provisioned.
-  if (!(await scrub())) {
-    return {
-      kind: 'refused',
-      stage: 'cleanup',
-      status: 500,
-      message: `credential cleanup could not be confirmed; the project is not provisioned${proof.detail ? ` (${proof.detail})` : ''}`,
-    }
-  }
-  if (!proof.cloned) {
-    return {
-      kind: 'refused',
-      stage: 'clone',
-      status: 502,
-      message: `repository clone failed (${proof.reason}); the project is not provisioned${proof.detail ? `: ${proof.detail}` : ''}`,
-    }
-  }
-
-  return { kind: 'provisioned', headCommit: proof.headCommit, unborn: proof.unborn, detail: proof.detail }
 }
 
 /**

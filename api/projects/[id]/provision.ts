@@ -5,6 +5,7 @@ import { createProjectSandbox, runShellCapture } from '../../_lib/sandbox.js'
 import { json, badRequest, unauthorized, originOkStrict } from '../../_lib/http.js'
 import { redactSecrets, redactValue } from '../../_lib/redact.js'
 import { clonePaths, isSafeRepoFullName, provisionRepository } from '../../_lib/git-credential.js'
+import { secureWrite, type SecureFileChannel } from '../../_lib/sandbox-files.js'
 import crypto from 'node:crypto'
 
 /**
@@ -32,51 +33,6 @@ function projectIdToRepoId(id: string): number | null {
   if (!m) return null
   const n = Number(m[1])
   return Number.isFinite(n) ? n : null
-}
-
-type SandboxLike = Awaited<ReturnType<typeof createProjectSandbox>>
-
-type FileSystemLike = {
-  writeFile(path: string, data: string, encoding?: string): Promise<void>
-  chmod(path: string, mode: number): Promise<void>
-  stat(path: string): Promise<{ mode: number }>
-}
-
-/**
- * Writes a file at the requested mode and then reads the mode back.
- *
- * `writeFiles` accepts a `mode`, so the credential can be created with its
- * permissions instead of being created world-readable and narrowed afterwards.
- * The mode is verified rather than assumed: a channel that ignores it reports a
- * mismatch and the caller refuses to clone.
- */
-async function secureWrite(
-  sandbox: SandboxLike,
-  path: string,
-  content: string,
-  mode: number,
-): Promise<{ ok: boolean; mode: number | null }> {
-  try {
-    const batch = sandbox as unknown as {
-      writeFiles?: (files: Array<{ path: string; content: string; mode?: number }>) => Promise<void>
-    }
-    const fs = sandbox.fs as unknown as FileSystemLike
-    if (typeof batch.writeFiles === 'function') {
-      await batch.writeFiles([{ path, content, mode }])
-    } else {
-      await fs.writeFile(path, content, 'utf8')
-    }
-    try {
-      await fs.chmod(path, mode)
-    } catch {
-      // Verification below decides; a chmod failure is not silently accepted.
-    }
-    const stats = await fs.stat(path)
-    const observed = stats.mode & 0o777
-    return { ok: observed === mode, mode: observed }
-  } catch {
-    return { ok: false, mode: null }
-  }
 }
 
 export async function POST(req: Request): Promise<Response> {
@@ -118,10 +74,17 @@ export async function POST(req: Request): Promise<Response> {
 
     const secretList = [session.gh_token, process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY]
     // The credential reaches the sandbox through the filesystem API only, so it is
-    // never an argument, a URL or a stream. When that channel cannot also restrict
-    // and report permissions the route stops instead of cloning anyway.
-    const fs = sandbox.fs as unknown as Partial<FileSystemLike> | undefined
-    if (!fs || typeof fs.writeFile !== 'function' || typeof fs.chmod !== 'function' || typeof fs.stat !== 'function') {
+    // never an argument, a URL or a stream. This assignment is the compile-time
+    // proof of the assumption: the installed SDK must keep a write call that takes
+    // a `mode`, plus `chmod` and `stat`, or `typecheck:api` fails here.
+    const channel: SecureFileChannel = sandbox
+    // The same assumption is re-checked at runtime, because shipped JavaScript can
+    // disagree with its own declarations.
+    if (
+      typeof channel.writeFiles !== 'function' ||
+      typeof channel.fs?.chmod !== 'function' ||
+      typeof channel.fs?.stat !== 'function'
+    ) {
       return safeFailure(
         503,
         'credential transport unavailable: refusing to clone without verifiable file permissions',
@@ -133,7 +96,7 @@ export async function POST(req: Request): Promise<Response> {
     const paths = clonePaths(crypto.randomBytes(8).toString('hex'))
     const outcome = await provisionRepository(
       {
-        writeSecureFile: (target, content, mode) => secureWrite(sandbox, target, content, mode),
+        writeSecureFile: (target, content, mode) => secureWrite(channel, target, content, mode),
         runShell: (script) => runShellCapture(sandbox, script),
       },
       {
