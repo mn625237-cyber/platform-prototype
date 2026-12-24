@@ -7,6 +7,7 @@ import {
 } from 'lucide-react'
 import { applyResolvedTheme, useResolvedTheme, useThemeMode } from './theme'
 import { IntegrationsScreen } from './features/integrations/IntegrationsScreen'
+import { ConnectionsScreen } from './features/connections/ConnectionsScreen'
 import {
   activeTaskCopy,
   parseActiveTask,
@@ -981,7 +982,15 @@ function App() {
           </section>
         )}
 
-        {activeNav === 'tools' && <IntegrationsScreen />}
+        {activeNav === 'tools' && (
+          <>
+            <ConnectionsScreen />
+            <details className="legacy-integrations">
+              <summary>مركز الفحص السابق (GitHub والتوثيق)</summary>
+              <IntegrationsScreen />
+            </details>
+          </>
+        )}
 
         {activeNav === 'activity' && (
           <section className="placeholder-screen">

@@ -147,7 +147,8 @@ test('the screen offers no action it cannot honour', () => {
 
 test('the tools tab now renders the connections screen, not a placeholder', () => {
   const app = readFileSync('src/App.tsx', 'utf8')
+  assert.match(app, /import \{ ConnectionsScreen \} from '\.\/features\/connections\/ConnectionsScreen'/)
+  assert.match(app, /<ConnectionsScreen \/>/)
   assert.match(app, /import \{ IntegrationsScreen \} from '\.\/features\/integrations\/IntegrationsScreen'/)
-  assert.match(app, /activeNav === 'tools' && <IntegrationsScreen \/>/)
   assert.equal(app.includes('هذا القسم قيد التخطيط'), false)
 })
