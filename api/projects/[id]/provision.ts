@@ -2,7 +2,7 @@ import { getSessionFromRequest, reauthRequired } from '../../_lib/auth.js'
 import { isGitHubAuthError, listUserRepos, type RepoSummary } from '../../_lib/github.js'
 import { getSql } from '../../_lib/db.js'
 import { createProjectSandbox } from '../../_lib/sandbox.js'
-import { json, badRequest, unauthorized, originOk } from '../../_lib/http.js'
+import { json, badRequest, unauthorized, originOkStrict } from '../../_lib/http.js'
 import { redactSecrets, redactValue } from '../../_lib/redact.js'
 import {
   buildAskpassScript,
@@ -42,11 +42,17 @@ function projectIdToRepoId(id: string): number | null {
 
 type SandboxLike = Awaited<ReturnType<typeof createProjectSandbox>>
 
-async function chmodQuiet(sandbox: SandboxLike, path: string, mode: number): Promise<void> {
+/**
+ * Permissions are part of the credential channel, not a nicety: a secret readable
+ * by every process in the sandbox is a leak we created. Failure is reported so the
+ * caller can stop instead of cloning anyway.
+ */
+async function secureFile(sandbox: SandboxLike, path: string, mode: number): Promise<boolean> {
   try {
     await sandbox.fs.chmod(path, mode)
+    return true
   } catch {
-    // Best effort: the file is removed again in `scrubCredentials` either way.
+    return false
   }
 }
 
@@ -62,7 +68,7 @@ async function scrubCredentials(sandbox: SandboxLike, paths: { secretPath: strin
 }
 
 export async function POST(req: Request): Promise<Response> {
-if (!originOk(req)) return badRequest('Invalid origin')
+if (!originOkStrict(req)) return badRequest('Invalid origin')
   const session = await getSessionFromRequest(req)
   if (!session) return unauthorized()
 
@@ -116,10 +122,18 @@ if (!originOk(req)) return badRequest('Invalid origin')
     let cloneDetail = ''
     let scrubbed: boolean | null = null
     try {
+      const fsApi = sandbox.fs as { chmod?: unknown }
+      if (typeof fsApi.chmod !== 'function') {
+        return safeFailure(503, 'credential transport unavailable: cannot restrict credential file permissions', secrets)
+      }
       await sandbox.fs.writeFile(paths.secretPath, session.gh_token, 'utf8')
-      await chmodQuiet(sandbox, paths.secretPath, 0o600)
+      if (!(await secureFile(sandbox, paths.secretPath, 0o600))) {
+        return safeFailure(503, 'credential transport unavailable: credential permissions could not be restricted', secrets)
+      }
       await sandbox.fs.writeFile(paths.askpassPath, buildAskpassScript(paths.secretPath), 'utf8')
-      await chmodQuiet(sandbox, paths.askpassPath, 0o700)
+      if (!(await secureFile(sandbox, paths.askpassPath, 0o700))) {
+        return safeFailure(503, 'credential transport unavailable: helper permissions could not be restricted', secrets)
+      }
       // argv holds paths only: git reads the credential through GIT_ASKPASS.
       const cmd = await sandbox.runCommand({
         cmd: 'sh',
@@ -132,6 +146,15 @@ if (!originOk(req)) return badRequest('Invalid origin')
       cloneDetail = redactSecrets(e instanceof Error ? e.message : 'clone failed', secrets)
     } finally {
       scrubbed = await scrubCredentials(sandbox, paths)
+    }
+    // A credential that could not be confirmed gone is a failed provision: the
+    // route must not answer `provisioned` while the secret may still exist.
+    if (scrubbed !== true) {
+      return safeFailure(
+        500,
+        `credential cleanup could not be confirmed; the project is not marked provisioned (${cloneDetail || 'no clone detail'})`,
+        secrets,
+      )
     }
     if (!cloned) {
       return safeFailure(502, `repository clone failed: ${cloneDetail}`, secrets)
@@ -156,7 +179,7 @@ if (!originOk(req)) return badRequest('Invalid origin')
       opencodeSessionId: null,
       // Never the raw stream: a boolean, a scrub verdict and a redacted tail.
       cloned,
-      credentialsScrubbed: scrubbed,
+      credentialsScrubbed: true,
       cloneDetail: cloneDetail.slice(0, 300),
     })
   } catch (e) {

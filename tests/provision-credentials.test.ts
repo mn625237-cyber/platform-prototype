@@ -131,3 +131,37 @@ test('the credential is scrubbed in a finally block, before any early return', (
   assert.ok(finallyIndex > 0 && finallyIndex < earlyReturn)
   assert.match(route, /async function scrubCredentials\(/)
 })
+
+test('the credential channel is closed, not best-effort', () => {
+  // chmod failure must stop the clone: an unreadable-permission secret is a leak.
+  assert.equal(route.includes('chmodQuiet'), false, 'no silent chmod')
+  for (const mode of ['0o600', '0o700']) {
+    assert.match(route, new RegExp(`secureFile\\(sandbox, paths\\.\\w+, ${mode}\\)`))
+  }
+  assert.match(route, /cannot restrict credential file permissions/)
+  assert.match(route, /credential permissions could not be restricted/)
+  assert.match(route, /helper permissions could not be restricted/)
+  // A missing chmod API is a transport failure, not a reason to continue.
+  assert.match(route, /typeof fsApi\.chmod !== 'function'/)
+  assert.match(route, /if \(!fs \|\| typeof fs\.writeFile !== 'function'\)/)
+})
+
+test('an unconfirmed scrub never answers "provisioned"', () => {
+  const scrubCheck = route.indexOf('if (scrubbed !== true)')
+  const insert = route.indexOf('INSERT INTO projects')
+  assert.ok(scrubCheck > 0, 'the scrub verdict is checked')
+  assert.ok(scrubCheck < insert, 'the scrub verdict is checked before the project row is written')
+  assert.match(route, /credential cleanup could not be confirmed/)
+  // The success payload can only claim a scrub that was proven.
+  assert.match(route, /credentialsScrubbed: true/)
+  assert.equal(route.includes('credentialsScrubbed: scrubbed'), false)
+})
+
+test('the route refuses a state-changing call without a matching Origin', () => {
+  assert.match(route, /import \{[^}]*originOkStrict[^}]*\} from '..\/..\/_lib\/http.js'/)
+  assert.match(route, /if \(!originOkStrict\(req\)\) return badRequest\('Invalid origin'\)/)
+  assert.ok(
+    route.indexOf('originOkStrict(req)') < route.indexOf('createProjectSandbox('),
+    'the origin guard runs before a sandbox is created',
+  )
+})
