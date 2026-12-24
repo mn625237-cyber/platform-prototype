@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { expectedOrigin, originOk, originOkStrict } from '../api/_lib/http.ts'
 
@@ -80,17 +81,91 @@ test('every state-changing route checks the origin before doing any work', () =>
   }
 })
 
-test('every write route in the repo is either guarded here or deferred with a reason', () => {
-  // `provision.ts` is rewritten by fix/p0-credential-transport (#2), which is the
-  // only branch allowed to touch it; that PR carries the same guard. Anything
-  // else must already be strict, so a new POST route cannot slip in unguarded.
-  const guarded = ['../api/tasks/index.ts', '../api/tasks/[id]/cancel.ts', '../api/auth/logout.ts']
-  for (const file of guarded) {
-    const source = readFileSync(new URL(file, import.meta.url), 'utf8')
-    assert.match(source, /originOkStrict/, file)
+/**
+ * `provision.ts` is rewritten by `fix/p0-credential-transport` (#2), the only
+ * branch allowed to touch it; that PR carries the same strict guard and asserts
+ * it. The map is verified below, so it cannot drift into hiding a new file.
+ */
+const DEFERRED = new Map<string, string>([
+  ['../api/projects/[id]/provision.ts', 'rewritten in #2 with the same guard'],
+])
+
+function apiFiles(dir = new URL('../api', import.meta.url).pathname): string[] {
+  const out: string[] = []
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry)
+    if (statSync(full).isDirectory()) out.push(...apiFiles(full))
+    else if (entry.endsWith('.ts')) out.push(full)
   }
-  const provision = readFileSync(new URL('../api/projects/[id]/provision.ts', import.meta.url), 'utf8')
-  assert.match(provision, /export async function POST/)
-  // Until #2 lands, provisioning keeps the documented permissive guard.
-  assert.match(provision, /originOk\(req\)/)
+  return out
+}
+
+/** True when the file, or a `_lib` module it imports, applies the strict guard. */
+function strictlyGuarded(file: string): boolean {
+  const source = readFileSync(file, 'utf8')
+  if (source.includes('originOkStrict(')) return true
+  for (const match of source.matchAll(/from '(\.\.?\/[^']*_lib\/[^']+)\.js'/g)) {
+    const target = new URL(match[1].replace(/^(\.\.\/)+/, '') + '.ts', new URL('../api/', import.meta.url))
+    try {
+      if (readFileSync(target, 'utf8').includes('originOkStrict(')) return true
+    } catch {
+      // Not a module we can follow; the route must guard itself.
+    }
+  }
+  return false
+}
+
+test('every write handler in the repo applies the strict origin guard', () => {
+  const writeHandlers = apiFiles().filter((file) =>
+    /export async function (POST|PUT|PATCH|DELETE)\b/.test(readFileSync(file, 'utf8')),
+  )
+  assert.ok(writeHandlers.length >= 4, 'the scan finds the write routes')
+  const unguarded = writeHandlers.filter((file) => {
+    const key = file.slice(file.indexOf('/api/'))
+    if (DEFERRED.has(key)) return false
+    return !strictlyGuarded(file)
+  })
+  assert.deepEqual(unguarded.map((file) => file.slice(file.indexOf('/api/'))), [])
+})
+
+test('the deferred entry still describes a real file and a real guard', () => {
+  for (const [file, reason] of DEFERRED) {
+    const source = readFileSync(new URL(file, import.meta.url), 'utf8')
+    assert.match(source, /export async function POST/, file)
+    assert.ok(reason.length > 0)
+    // Until #2 lands it keeps the documented permissive guard, not none at all.
+    assert.match(source, /originOk\(req\)/, file)
+  }
+})
+
+test('the forwarded proto cannot be used to downgrade the comparison', () => {
+  const post = (headers: Record<string, string>) => req('POST', { host: 'app.test', ...headers })
+  // Vercel terminates TLS and sets the header; absence means https.
+  assert.equal(expectedOrigin(req('POST', { host: 'app.test' })), 'https://app.test')
+  assert.equal(originOkStrict(post({ origin: 'https://app.test' })), true)
+  // An http entry on its own is honoured (local/other platforms).
+  assert.equal(expectedOrigin(post({ 'x-forwarded-proto': 'http' })), 'http://app.test')
+  assert.equal(originOkStrict(post({ 'x-forwarded-proto': 'http', origin: 'https://app.test' })), false)
+  // A chain that contains https is https: a forged `http` cannot weaken it.
+  assert.equal(expectedOrigin(post({ 'x-forwarded-proto': 'http, https' })), 'https://app.test')
+  assert.equal(expectedOrigin(post({ 'x-forwarded-proto': 'https, http' })), 'https://app.test')
+  assert.equal(originOkStrict(post({ 'x-forwarded-proto': 'http, https', origin: 'http://app.test' })), false)
+  // An unreadable scheme refuses instead of guessing.
+  assert.equal(expectedOrigin(post({ 'x-forwarded-proto': 'ftp' })), null)
+  assert.equal(originOkStrict(post({ 'x-forwarded-proto': 'ftp', origin: 'https://app.test' })), false)
+  assert.equal(expectedOrigin(post({ 'x-forwarded-proto': ' , ' })), 'https://app.test')
+})
+
+test('the platform headers are the only source of the expected origin', () => {
+  // `Origin` is client input; the expectation must come from `host` + proto, so a
+  // forged Origin can never define what "same origin" means.
+  const forged = req('POST', { host: 'app.test', origin: 'https://evil.test' })
+  assert.notEqual(expectedOrigin(forged), 'https://evil.test')
+  assert.equal(originOkStrict(forged), false)
+  // Preview deployment hostnames are handled by the same rule, no config needed.
+  const preview = req('POST', {
+    host: 'platform-prototype-git-feature-user.vercel.app',
+    origin: 'https://platform-prototype-git-feature-user.vercel.app',
+  })
+  assert.equal(originOkStrict(preview), true)
 })
