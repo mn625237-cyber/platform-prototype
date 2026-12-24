@@ -10,6 +10,9 @@ import { verifyIntegration } from '../../_lib/integrations/verify.js'
 
 export const config = { runtime: 'nodejs' as const }
 
+/** A probe is an outbound call to the provider: a click loop must not hammer it. */
+const PROBE_MIN_INTERVAL_MS = 5000
+
 export async function POST(req: Request): Promise<Response> {
   return await handleVerify(req, liveDeps())
 }
@@ -27,6 +30,19 @@ export async function handleVerify(req: Request, deps: RouteDeps): Promise<Respo
   try {
     const sql = deps.sql()
     const stored = await getState(sql, spec.id)
+    const lastProbeAt = stored?.lastProbe ? Date.parse(stored.lastProbe.at) : Number.NaN
+    if (Number.isFinite(lastProbeAt)) {
+      const elapsed = deps.now().getTime() - lastProbeAt
+      if (elapsed < PROBE_MIN_INTERVAL_MS) {
+        return json(
+          {
+            error: 'probe_throttled',
+            retry_after_seconds: Math.max(1, Math.ceil((PROBE_MIN_INTERVAL_MS - elapsed) / 1000)),
+          },
+          { status: 429 },
+        )
+      }
+    }
     const consent = stored ? stored.consent : 'none'
     const outcome = await verifyIntegration({
       integrationId: spec.id,
