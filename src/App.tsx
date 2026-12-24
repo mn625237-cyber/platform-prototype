@@ -6,6 +6,7 @@ import {
   Settings, Sparkles, Square, Sun, Wrench, X,
 } from 'lucide-react'
 import { applyResolvedTheme, useResolvedTheme, useThemeMode } from './theme'
+import { IntegrationsScreen } from './features/integrations/IntegrationsScreen'
 import {
   activeTaskCopy,
   parseActiveTask,
@@ -980,13 +981,7 @@ function App() {
           </section>
         )}
 
-        {activeNav === 'tools' && (
-          <section className="placeholder-screen">
-            <div className="placeholder-icon"><Wrench size={28} /></div>
-            <h2>الأدوات والتكاملات</h2>
-            <p>هذا القسم قيد التخطيط للمرحلة القادمة. المهام الأساسية متاحة الآن من شاشة المحادثة.</p>
-          </section>
-        )}
+        {activeNav === 'tools' && <IntegrationsScreen />}
 
         {activeNav === 'activity' && (
           <section className="placeholder-screen">
