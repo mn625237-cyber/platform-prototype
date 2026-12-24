@@ -638,3 +638,63 @@ test('the decide route refuses an approval after the policy was narrowed', async
   assert.equal((await payload(decided)).reason, 'policy_changed_to_deny_writes')
   assert.equal(log.filter((url) => url.includes('/v12/deployments/')).length, 0)
 })
+/** A connection that approves everything by hand, so the test proves consent, not defaults. */
+async function connectedAsking(store: MemoryConnections, scopes = ['deployments:read', 'deployments:cancel']) {
+  const connection = await connected(store, scopes)
+  return (await store.update(connection.id, 'user-1', { approvalPolicy: 'always_ask' })) ?? connection
+}
+
+test('a read approved under always_ask runs once through the routes while writes are switched off', async () => {
+  const store = new MemoryConnections()
+  const log: string[] = []
+  const d = deps(store, { env: { CONNECTIONS_WRITE_TOOLS: undefined }, fetchLog: log })
+  const connection = await connectedAsking(store)
+  const session = await cookie()
+
+  const asked = await handleToolRun(
+    request('/api/tools/run', {
+      method: 'POST',
+      session,
+      body: { connectionId: connection.id, toolId: 'vercel.projects.list', args: { limit: 5 } },
+    }),
+    d,
+  )
+  assert.equal(asked.status, 202, 'a read under always_ask waits for a human, not for the write switch')
+  const pending = await payload(asked)
+  const call = pending.call as Row
+
+  const decided = await handleCallDecide(
+    request(`/api/tools/calls/${String(call.id)}/decide`, {
+      method: 'POST',
+      session,
+      body: { decision: 'approve', fingerprint: call.fingerprint },
+    }),
+    d,
+  )
+  assert.equal(decided.status, 200)
+  assert.equal((await payload(decided)).status, 'executed')
+  assert.equal(log.filter((url) => url.includes('/v10/projects')).length, 1, 'the provider was called exactly once')
+})
+
+test('a write under always_ask is refused while writes are switched off, with no provider call', async () => {
+  const store = new MemoryConnections()
+  const log: string[] = []
+  const d = deps(store, { env: { CONNECTIONS_WRITE_TOOLS: undefined }, fetchLog: log })
+  const connection = await connectedAsking(store)
+  const session = await cookie()
+
+  const refused = await handleToolRun(
+    request('/api/tools/run', {
+      method: 'POST',
+      session,
+      body: { connectionId: connection.id, toolId: 'vercel.deployment.cancel', args: { deployment: 'dpl_1' } },
+    }),
+    d,
+  )
+  assert.equal(refused.status, 403)
+  const body = await payload(refused)
+  assert.equal(body.status, 'refused')
+  assert.equal(body.reason, 'write_tools_disabled')
+  assert.equal((body.call as Row).status, 'refused', 'the refusal is recorded, not swallowed')
+  assert.equal(log.filter((url) => url.includes('/v12/deployments/')).length, 0, 'no write request left the server')
+})

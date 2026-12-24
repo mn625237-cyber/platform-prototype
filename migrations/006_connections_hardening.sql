@@ -73,10 +73,17 @@ ALTER TABLE oauth_states ADD COLUMN IF NOT EXISTS session_binding TEXT;
 -- or without a session binding can never be redeemed, so leaving it "open" would
 -- be a lie. A row written by the new code carries both and is left untouched, which
 -- is what makes a second application of this file a no-op for live flows.
+-- A state is legacy when it lacks either half of the binding, including the case
+-- where the column exists but is empty: an empty string can never match a session
+-- fingerprint, so such a row is dead whether or not it looks "filled".
+-- A row that is already consumed is never touched, at any run.
 UPDATE oauth_states
-  SET consumed_at = COALESCE(consumed_at, now())
+  SET consumed_at = now()
   WHERE consumed_at IS NULL
-    AND (code_verifier_sealed IS NULL OR session_binding IS NULL);
+    AND (
+      NULLIF(btrim(code_verifier_sealed), '') IS NULL
+      OR NULLIF(btrim(session_binding), '') IS NULL
+    );
 
 ALTER TABLE oauth_states DROP COLUMN IF EXISTS code_verifier;
 
@@ -86,7 +93,10 @@ ALTER TABLE oauth_states
   ADD CONSTRAINT oauth_states_live_binding_check
   CHECK (
     consumed_at IS NOT NULL
-    OR (code_verifier_sealed IS NOT NULL AND session_binding IS NOT NULL)
+    OR (
+      NULLIF(btrim(code_verifier_sealed), '') IS NOT NULL
+      AND NULLIF(btrim(session_binding), '') IS NOT NULL
+    )
   );
 
 -- 6) Writes are off by default at the data layer too.

@@ -111,12 +111,15 @@ test('the oauth verifier is sealed and bound to a session, never stored in the c
   assert.match(HARDENING, /ADD COLUMN IF NOT EXISTS session_binding TEXT/)
   assert.match(HARDENING, /DROP COLUMN IF EXISTS code_verifier/)
   // Old flows are closed, not relabelled; live ones must be complete.
-  assert.match(HARDENING, /UPDATE oauth_states\s+SET consumed_at = COALESCE\(consumed_at, now\(\)\)/)
+  assert.match(HARDENING, /UPDATE oauth_states\s+SET consumed_at = now\(\)\s+WHERE consumed_at IS NULL/)
   // Only states written before the binding existed are closed; a live one is left alone.
-  assert.match(
-    HARDENING,
-    /WHERE consumed_at IS NULL\s+AND \(code_verifier_sealed IS NULL OR session_binding IS NULL\)/,
-  )
+  assert.match(HARDENING, /WHERE consumed_at IS NULL/)
+  // Empty is as dead as missing: both halves are compared after trimming.
+  assert.match(HARDENING, /NULLIF\(btrim\(code_verifier_sealed\), ''\) IS NULL/)
+  assert.match(HARDENING, /NULLIF\(btrim\(session_binding\), ''\) IS NULL/)
+  // A consumed row is never rewritten: the update only looks at unconsumed ones.
+  assert.ok(!/SET consumed_at = [^;]*WHERE[^;]*consumed_at IS NOT NULL/.test(HARDENING))
+  assert.match(HARDENING, /SET consumed_at = now\(\),?\s*WHERE consumed_at IS NULL/)
   assert.match(HARDENING, /oauth_states_live_binding_check/)
 })
 

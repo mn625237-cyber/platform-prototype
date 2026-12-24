@@ -688,3 +688,21 @@ test('a write approved while writes are switched off runs nothing at all', async
   assert.equal(calls.length, 0)
   assert.equal((await store.listCalls(USER, null, 10))[0].status, 'refused')
 })
+
+test('a tool the server registry does not know is refused, whatever the client calls it', async () => {
+  const { store, calls, deps } = setup(undefined, WRITES_ON)
+  const connection = await connect(store)
+  const outcome = await runTool(deps, {
+    userId: USER,
+    connectionId: connection.id,
+    toolId: 'vercel.projects.nuke',
+    args: {},
+    actor: 'user',
+    projectId: null,
+  })
+  assert.equal(outcome.kind, 'refused')
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.reason, 'unknown_tool')
+  assert.equal(outcome.call, null, 'nothing is even recorded: there is no scope or risk to record')
+  assert.equal(calls.length, 0)
+})

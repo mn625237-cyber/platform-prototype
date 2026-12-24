@@ -279,3 +279,94 @@ test('re-applying with a live state present changes nothing else', async () => {
   await db.exec(HARDENING)
   assert.deepEqual(await snapshot(), before)
 })
+
+// The file is split exactly where the binding columns exist, so that rows missing
+// one half can be modelled. The statements, their order and their text are the
+// migration's own; only fixture inserts are interleaved.
+const SPLIT_AT = '-- Close only the states that predate the binding'
+const HARDENING_BEFORE_CLOSE = HARDENING.slice(0, HARDENING.indexOf(SPLIT_AT))
+const HARDENING_REST = HARDENING.slice(HARDENING.indexOf(SPLIT_AT))
+
+test('legacy states of every shape are closed, a consumed one is untouched, and a live one is not burned', async () => {
+  const db = await freshDatabase()
+  await seedLegacy(db)
+
+  await db.exec(HARDENING_BEFORE_CLOSE) // adds the binding columns, nothing else matters here
+  await db.exec(`
+    INSERT INTO oauth_states (state, integration_id, user_id, redirect_uri, expires_at,
+                              code_verifier, code_verifier_sealed, session_binding)
+      VALUES
+        ('legacy-no-sealed',  'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
+         now() + interval '10 minutes', 'clear-text', NULL, 'binding-only'),
+        ('legacy-no-binding', 'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
+         now() + interval '10 minutes', 'clear-text', 'sealed-only', NULL),
+        ('legacy-empty-sealed', 'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
+         now() + interval '10 minutes', 'clear-text', '', 'binding-only'),
+        ('legacy-empty-binding', 'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
+         now() + interval '10 minutes', 'clear-text', 'sealed-only', '   '),
+        ('legacy-consumed', 'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
+         now() + interval '10 minutes', 'clear-text', NULL, NULL);
+    UPDATE oauth_states SET consumed_at = '2026-01-15T10:00:00Z' WHERE state = 'legacy-consumed';
+  `)
+
+  const consumedBefore = (await db.query<Row>(
+    `SELECT consumed_at FROM oauth_states WHERE state = 'legacy-consumed'`,
+  )).rows[0].consumed_at
+
+  await db.exec(HARDENING_REST) // the real close statement, twice to prove it settles
+  await db.exec(HARDENING_REST)
+
+  const rows = (await db.query<Row>(
+    `SELECT state, consumed_at, code_verifier_sealed, session_binding FROM oauth_states ORDER BY state`,
+  )).rows
+  const byState = new Map(rows.map((row) => [String(row.state), row]))
+  for (const state of [
+    'state-legacy',
+    'legacy-no-sealed',
+    'legacy-no-binding',
+    'legacy-empty-sealed',
+    'legacy-empty-binding',
+  ]) {
+    assert.ok(byState.get(state)?.consumed_at, `${state} must be closed: it cannot be redeemed`)
+  }
+  assert.deepEqual(
+    byState.get('legacy-consumed')?.consumed_at,
+    consumedBefore,
+    'a row that was already consumed keeps its original timestamp',
+  )
+
+  // The new code starts its own flow after the migration.
+  await db.query(
+    `INSERT INTO oauth_states (state, integration_id, user_id, redirect_uri, expires_at,
+                               code_verifier_sealed, session_binding)
+     VALUES ('state-live', 'vercel', '11111111-1111-1111-1111-111111111111', 'https://app.test/cb',
+             now() + interval '10 minutes', 'v2.iv.tag.cipher', 'session-fingerprint')`,
+  )
+  await db.exec(HARDENING)
+
+  assert.equal(
+    (await db.query<Row>(`SELECT consumed_at FROM oauth_states WHERE state = 'state-live'`)).rows[0].consumed_at,
+    null,
+    're-applying the migration must not consume a live flow',
+  )
+
+  // Exactly one redemption, in the shape the application uses.
+  const redeem = () =>
+    db.query<Row>(
+      `UPDATE oauth_states SET consumed_at = now()
+       WHERE state = 'state-live' AND user_id = '11111111-1111-1111-1111-111111111111'
+         AND session_binding = 'session-fingerprint' AND consumed_at IS NULL AND expires_at > now()
+       RETURNING state`,
+    )
+  assert.equal((await redeem()).rows.length, 1, 'the live state is redeemable once')
+  assert.equal((await redeem()).rows.length, 0, 'and only once')
+
+  // A third application must change nothing at all.
+  const snapshot = async () =>
+    (await db.query<Row>(
+      `SELECT state, consumed_at, code_verifier_sealed, session_binding FROM oauth_states ORDER BY state`,
+    )).rows
+  const before = await snapshot()
+  await db.exec(HARDENING)
+  assert.deepEqual(await snapshot(), before, 'the third application is a no-op, row for row')
+})

@@ -30,6 +30,15 @@ export const PROBE_MIN_INTERVAL_MS = 5000
 export const APPROVAL_TTL_MS = 15 * 60 * 1000
 
 /** Writes are off unless an operator turns them on, and off means refused and recorded. */
+/**
+ * The only classification that matters: everything the server registry does not
+ * label exactly `read` needs write permission. An unknown or unlabelled risk is
+ * therefore a write, never a free pass.
+ */
+export function needsWritePermission(tool: Pick<ToolSpec, 'risk'>): boolean {
+  return tool.risk !== 'read'
+}
+
 export function writeToolsEnabled(env: Record<string, string | undefined>): boolean {
   const raw = (env.CONNECTIONS_WRITE_TOOLS ?? '').trim().toLowerCase()
   return raw === 'on' || raw === 'true' || raw === '1'
@@ -67,7 +76,7 @@ async function execute(
   const at = deps.now().toISOString()
   // A write is checked against the policy as it stands *now*, not as it stood
   // when the approval was requested. The owner may have narrowed it since.
-  if (tool.risk !== 'read') {
+  if (needsWritePermission(tool)) {
     const current = await deps.store.get(connection.id, connection.userId)
     if (!current || current.approvalPolicy === 'deny_writes' || !writeToolsEnabled(deps.env)) {
       const refused = await deps.store.finishCall(call.id, 'refused', null, 'policy_deny_writes', at)
@@ -160,7 +169,7 @@ export async function runTool(
   }
 
   // A write is off by default: it is refused and recorded, never silently dropped.
-  if (tool.risk !== 'read' && !writeToolsEnabled(deps.env)) return await record('refused', 'write_tools_disabled')
+  if (needsWritePermission(tool) && !writeToolsEnabled(deps.env)) return await record('refused', 'write_tools_disabled')
   if (connection.status !== 'connected' && !input.allowUnverified) {
     return { kind: 'refused', reason: 'not_connected', call: null }
   }
@@ -258,7 +267,7 @@ export async function decideToolCall(
   }
   // The switch guards writes, not consent: a read approved under `always_ask` is
   // still a human decision, and switching writes off must not silently disable it.
-  if (tool.risk !== 'read' && !writeToolsEnabled(deps.env)) {
+  if (needsWritePermission(tool) && !writeToolsEnabled(deps.env)) {
     const failed = await deps.store.finishCall(claimed.id, 'failed', null, 'write_tools_disabled', at)
     return { kind: 'refused', reason: 'write_tools_disabled', call: failed ?? claimed }
   }
