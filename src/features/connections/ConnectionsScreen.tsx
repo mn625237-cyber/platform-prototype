@@ -12,11 +12,13 @@ import {
   decisionPayload,
   mayTest,
   pendingCalls,
+  probeSummary,
   providerCopy,
   relativeTime,
   splitScopes,
   type CallView,
   type ConnectionView,
+  type ProbeResult,
   type ScopeView,
 } from './model'
 
@@ -35,6 +37,8 @@ export function ConnectionsScreen() {
   const [snapshot, setSnapshot] = useState<Snapshot>(EMPTY)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  const [probing, setProbing] = useState<string | null>(null)
+  const [probe, setProbe] = useState<ProbeResult | null>(null)
   const [openForm, setOpenForm] = useState<string | null>(null)
   const [credential, setCredential] = useState('')
   const [chosenScopes, setChosenScopes] = useState<string[]>([])
@@ -136,21 +140,30 @@ export function ConnectionsScreen() {
   }
 
   async function testConnection(connection: ConnectionView) {
-    const response = await send(`/api/connections/${connection.id}/test`, 'POST')
-    if (!response) return
-    const payload = (await response.json().catch(() => null)) as { ok?: boolean; reason?: string } | null
-    if (response.status === 429) {
-      setNotice('الفحص يعمل الآن. انتظر خمس ثوانٍ قبل المحاولة التالية.')
-      return
+    setProbing(connection.id)
+    setProbe(null)
+    try {
+      const response = await send(`/api/connections/${connection.id}/test`, 'POST')
+      if (!response) return
+      if (response.status === 429) {
+        setNotice('الفحص يعمل الآن. انتظر خمس ثوانٍ قبل المحاولة التالية.')
+        return
+      }
+      const payload = (await response.json().catch(() => null)) as
+        | { ok?: boolean; account?: string | null; reason?: string | null; audit_recorded?: boolean; call_id?: string | null }
+        | null
+      setProbe({
+        ok: payload?.ok === true,
+        account: payload?.account ?? null,
+        reason: payload?.reason ?? null,
+        auditRecorded: payload?.audit_recorded === true,
+        callId: payload?.call_id ?? null,
+        connectionId: connection.id,
+      })
+      await load()
+    } finally {
+      setProbing(null)
     }
-    setNotice(
-      payload?.ok
-        ? 'الفحص نجح: الاتصال مُثبت الآن.'
-        : payload?.reason === 'credential_rejected'
-          ? 'رفض المزوّد البيانات. أعد الربط ببيانات صالحة.'
-          : 'لم يثبت الفحص الاتصال، فالحالة بقيت كما هي.',
-    )
-    await load()
   }
 
   async function changePolicy(connection: ConnectionView, policy: ConnectionView['approvalPolicy']) {
@@ -279,13 +292,23 @@ export function ConnectionsScreen() {
                   ))}
                 </div>
 
+                {probe?.connectionId === connection.id && (
+                  <div className={`connections-probe ${probeSummary(probe).tone}`} role="status">
+                    <strong>{probeSummary(probe).headline}</strong>
+                    <span>{probeSummary(probe).detail}</span>
+                    {probe.callId && <code className="connections-probe-id">سجل التدقيق: {probe.callId.slice(0, 8)}</code>}
+                  </div>
+                )}
+
                 <div className="connections-actions">
                   <button
                     type="button"
+                    className="connections-probe-button"
                     disabled={!mayTest(connection) || busy !== null}
                     onClick={() => void testConnection(connection)}
                   >
-                    <RefreshCw size={16} /> اختبر الآن
+                    <RefreshCw size={16} />
+                    {probing === connection.id ? 'جارٍ الفحص…' : `فحص اتصال ${providerCopy(connection.integrationId).name}`}
                   </button>
                   <button type="button" className="danger" onClick={() => void disconnect(connection)}>
                     <Trash2 size={16} /> فصل

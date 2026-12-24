@@ -7,9 +7,11 @@ import {
   RISK_COPY,
   STATUS_COPY,
   accountLine,
+  decisionPayload,
   mayRunTools,
   mayTest,
   pendingCalls,
+  probeSummary,
   providerCopy,
   relativeTime,
   splitScopes,
@@ -110,4 +112,60 @@ test('the stylesheet is RTL by construction and mobile first', () => {
   assert.match(css, /min-inline-size: 0/)
   assert.match(css, /@media \(min-width: 720px\)/)
   assert.match(css, /overflow-wrap: anywhere/)
+})
+
+test('a probe result tells the truth about what happened', () => {
+  const ok = probeSummary({
+    ok: true,
+    account: 'mn625237-cyber',
+    reason: null,
+    auditRecorded: true,
+    callId: 'call-1',
+    connectionId: 'c1',
+  })
+  assert.equal(ok.tone, 'ok')
+  assert.match(ok.headline, /mn625237-cyber/)
+  assert.match(ok.detail, /سجل التدقيق/)
+
+  const unlogged = probeSummary({
+    ok: true,
+    account: null,
+    reason: null,
+    auditRecorded: false,
+    callId: null,
+    connectionId: 'c1',
+  })
+  assert.match(unlogged.detail, /لم يُثبت تسجيل الفحص/, 'a probe without an audit row is not claimed as audited')
+
+  const rejected = probeSummary({
+    ok: false,
+    account: null,
+    reason: 'credential_rejected',
+    auditRecorded: true,
+    callId: 'call-2',
+    connectionId: 'c1',
+  })
+  assert.equal(rejected.tone, 'bad')
+  assert.match(rejected.headline, /رفض المزوّد/)
+  assert.match(rejected.detail, /مسجّلة/)
+})
+
+test('a decision always carries the fingerprint of its own operation', () => {
+  const call: CallView = {
+    id: 'call-1',
+    tool: 'vercel.deployment.cancel',
+    scope: 'deployments:cancel',
+    risk: 'write',
+    status: 'pending',
+    actor: 'agent',
+    createdAt: '2026-02-01T00:00:00.000Z',
+    fingerprint: 'a'.repeat(64),
+    expiresAt: '2026-02-01T00:15:00.000Z',
+    decidedBy: null,
+    error: null,
+  }
+  assert.deepEqual(decisionPayload(call, 'approve'), { decision: 'approve', fingerprint: 'a'.repeat(64) })
+  assert.deepEqual(decisionPayload(call, 'reject'), { decision: 'reject', fingerprint: 'a'.repeat(64) })
+  assert.equal(CALL_COPY.expired.tone, 'idle')
+  assert.equal(CALL_COPY.executing.tone, 'wait')
 })

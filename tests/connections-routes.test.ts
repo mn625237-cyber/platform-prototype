@@ -698,3 +698,99 @@ test('a write under always_ask is refused while writes are switched off, with no
   assert.equal((body.call as Row).status, 'refused', 'the refusal is recorded, not swallowed')
   assert.equal(log.filter((url) => url.includes('/v12/deployments/')).length, 0, 'no write request left the server')
 })
+test('the probe route answers with the real account and the audit row it wrote', async () => {
+  const store = new MemoryConnections()
+  const connection = await connected(store, ['identity:read'])
+  const log: string[] = []
+  const session = await cookie()
+  const response = await handleConnectionTest(
+    request(`/api/connections/${connection.id}/test`, { method: 'POST', session }),
+    deps(store, { fetchLog: log }),
+  )
+  assert.equal(response.status, 200)
+  const body = (await payload(response)) as Row
+  assert.equal(body.ok, true)
+  assert.equal(body.account, 'owner')
+  assert.equal(body.audit_recorded, true)
+  assert.ok(String(body.call_id).length > 0)
+  assert.equal(log.filter((url) => url.includes('/v2/user')).length, 1)
+
+  const audit = await store.listCalls('user-1', null, 5)
+  assert.equal(audit[0].id, String(body.call_id))
+  assert.equal(audit[0].tool, 'vercel.connection.probe')
+  assert.equal(audit[0].status, 'executed')
+  assert.equal((body.connection as Row).accountLabel, 'owner')
+  assert.equal((body.connection as Row).status, 'connected')
+})
+
+test('the probe route reports a rejected credential and marks the connection expired', async () => {
+  const store = new MemoryConnections()
+  const connection = await connected(store, ['identity:read'])
+  const d = deps(store)
+  d.fetch = async () => ({ status: 401, json: async () => ({ error: 'invalidToken' }) })
+  const response = await handleConnectionTest(
+    request(`/api/connections/${connection.id}/test`, { method: 'POST', session: await cookie() }),
+    d,
+  )
+  const body = (await payload(response)) as Row
+  assert.equal(body.ok, false)
+  assert.equal(body.reason, 'credential_rejected')
+  assert.equal((body.connection as Row).status, 'expired')
+  const audit = await store.listCalls('user-1', null, 5)
+  assert.equal(audit[0].status, 'failed')
+  assert.equal(audit[0].error, 'unauthorized')
+})
+
+test('the probe route refuses without the identity scope, and nothing reaches the provider', async () => {
+  const store = new MemoryConnections()
+  const connection = await connected(store, ['deployments:read'])
+  // The helper always adds identity:read; remove it to model a narrowed grant.
+  await store.update(connection.id, 'user-1', { grantedScopes: ['deployments:read'] })
+  const log: string[] = []
+  const response = await handleConnectionTest(
+    request(`/api/connections/${connection.id}/test`, { method: 'POST', session: await cookie() }),
+    deps(store, { fetchLog: log }),
+  )
+  assert.equal(response.status, 403)
+  assert.equal(((await payload(response)) as Row).reason, 'scope_not_granted')
+  assert.equal(log.length, 0)
+})
+
+test('the run route replays an idempotency key instead of calling the provider twice', async () => {
+  const store = new MemoryConnections()
+  const connection = await connected(store, ['deployments:read'])
+  const log: string[] = []
+  const d = deps(store, { fetchLog: log })
+  const session = await cookie()
+  const body = {
+    connectionId: connection.id,
+    toolId: 'vercel.projects.list',
+    args: {},
+    idempotencyKey: 'run-1',
+  }
+  const first = await handleToolRun(request('/api/tools/run', { method: 'POST', session, body }), d)
+  const second = await handleToolRun(request('/api/tools/run', { method: 'POST', session, body }), d)
+  assert.equal(first.status, 200)
+  assert.equal(second.status, 200)
+  assert.equal((await payload(first)).replay, false)
+  assert.equal((await payload(second)).replay, true)
+  assert.equal(log.filter((url) => url.includes('/v10/projects')).length, 1)
+})
+
+test('the run route refuses a write while writes are off, and says so', async () => {
+  const store = new MemoryConnections()
+  const connection = await connected(store, ['deployments:cancel'])
+  const log: string[] = []
+  const response = await handleToolRun(
+    request('/api/tools/run', {
+      method: 'POST',
+      session: await cookie(),
+      body: { connectionId: connection.id, toolId: 'vercel.deployment.cancel', args: { deployment: 'dpl_1' } },
+    }),
+    deps(store, { fetchLog: log, env: { CONNECTIONS_WRITE_TOOLS: '' } }),
+  )
+  assert.equal(response.status, 403)
+  assert.equal((await payload(response)).reason, 'write_tools_disabled')
+  assert.equal(log.length, 0)
+  assert.equal((await store.listCalls('user-1', null, 5))[0].status, 'refused')
+})
