@@ -1,11 +1,14 @@
 import crypto from 'node:crypto'
 
 /**
- * Envelope encryption for provider credentials. AES-256-GCM with a version
- * prefix so a rotation is a re-encrypt, never a migration. The key is derived
- * from an operator secret that never leaves the environment.
+ * Envelope encryption for provider credentials.
+ *
+ * AES-256-GCM, and every envelope is bound with additional authenticated data to
+ * the row it belongs to. A ciphertext copied from one user's row into another
+ * therefore fails to open, even with the same key: the binding is authenticated,
+ * not merely stored.
  */
-const VERSION = 'v1'
+const VERSION = 'v2'
 const ALGORITHM = 'aes-256-gcm'
 const IV_BYTES = 12
 
@@ -25,16 +28,30 @@ export function isEncryptionConfigured(env: Record<string, string | undefined>):
   return encryptionSecrets(env).length > 0
 }
 
-export function sealSecret(plaintext: string, secret: string): string {
+/** The binding a credential envelope is authenticated against. */
+export function credentialAad(userId: string, connectionId: string): string {
+  return `connection/${VERSION}/${userId}/${connectionId}`
+}
+
+/** The binding an oauth code verifier is authenticated against. */
+export function verifierAad(userId: string, state: string): string {
+  return `oauth-verifier/${VERSION}/${userId}/${state}`
+}
+
+export function sealSecret(plaintext: string, secret: string, aad: string): string {
   const iv = crypto.randomBytes(IV_BYTES)
   const cipher = crypto.createCipheriv(ALGORITHM, keyFrom(secret), iv)
+  cipher.setAAD(Buffer.from(aad, 'utf8'))
   const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()])
   const tag = cipher.getAuthTag()
   return [VERSION, iv.toString('base64url'), tag.toString('base64url'), ciphertext.toString('base64url')].join('.')
 }
 
-/** Returns null for a wrong key, a tampered envelope or an unknown version. */
-export function openSecret(envelope: string, secrets: readonly string[]): string | null {
+/**
+ * Returns null for a wrong key, a tampered envelope, an unknown version, or a
+ * binding that does not match the row it was read from.
+ */
+export function openSecret(envelope: string, secrets: readonly string[], aad: string): string | null {
   const parts = envelope.split('.')
   if (parts.length !== 4 || parts[0] !== VERSION) return null
   let iv: Buffer
@@ -47,9 +64,11 @@ export function openSecret(envelope: string, secrets: readonly string[]): string
   } catch {
     return null
   }
+  const binding = Buffer.from(aad, 'utf8')
   for (const secret of secrets) {
     try {
       const decipher = crypto.createDecipheriv(ALGORITHM, keyFrom(secret), iv)
+      decipher.setAAD(binding)
       decipher.setAuthTag(tag)
       const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8')
       return plaintext
@@ -61,5 +80,5 @@ export function openSecret(envelope: string, secrets: readonly string[]): string
 }
 
 export function keyVersionOf(envelope: string): number {
-  return envelope.startsWith(`${VERSION}.`) ? 1 : 0
+  return envelope.startsWith(`${VERSION}.`) ? 2 : 0
 }

@@ -17,6 +17,7 @@ export class MemoryConnections implements ConnectionsStore, AuthStateStore {
   readonly credentials = new Map<string, string>()
   readonly calls = new Map<string, ToolCall>()
   readonly states = new Map<string, PendingState & { consumedAt: string | null }>()
+  private readonly idempotency = new Map<string, string>()
   private seq = 0
 
   async list(userId: string, projectId: string | null): Promise<Connection[]> {
@@ -49,7 +50,7 @@ export class MemoryConnections implements ConnectionsStore, AuthStateStore {
       status: input.status,
       authKind: input.authKind,
       grantedScopes: [...input.grantedScopes],
-      approvalPolicy: existing?.approvalPolicy ?? 'auto_read',
+      approvalPolicy: input.approvalPolicy,
       accountLabel: input.accountLabel,
       lastError: null,
       lastProbeAt: existing?.lastProbeAt ?? null,
@@ -83,8 +84,9 @@ export class MemoryConnections implements ConnectionsStore, AuthStateStore {
     if (!row) return false
     this.connections.delete(id)
     this.credentials.delete(id)
+    // Mirrors ON DELETE SET NULL: the audit rows stay, detached, with the provider kept.
     for (const [callId, call] of this.calls) {
-      if (call.connectionId === id) this.calls.delete(callId)
+      if (call.connectionId === id) this.calls.set(callId, { ...call, connectionId: null })
     }
     return true
   }
@@ -112,10 +114,17 @@ export class MemoryConnections implements ConnectionsStore, AuthStateStore {
     return true
   }
 
-  async insertCall(input: NewCall): Promise<ToolCall> {
+  async insertCall(input: NewCall): Promise<{ call: ToolCall; reused: boolean }> {
+    // Check and claim in one synchronous step: no await separates them, so a
+    // parallel duplicate cannot slip through. This mirrors the partial unique index.
+    if (input.idempotencyKey) {
+      const existing = this.calls.get(this.idempotency.get(`${input.userId}:${input.idempotencyKey}`) ?? '')
+      if (existing) return { call: existing, reused: true }
+    }
     const call: ToolCall = {
       id: `call-${++this.seq}`,
       connectionId: input.connectionId,
+      integrationId: input.integrationId,
       userId: input.userId,
       projectId: input.projectId,
       tool: input.tool,
@@ -126,13 +135,22 @@ export class MemoryConnections implements ConnectionsStore, AuthStateStore {
       args: input.args,
       result: null,
       error: null,
+      fingerprint: input.fingerprint,
+      idempotencyKey: input.idempotencyKey,
       decidedBy: null,
       createdAt: input.now,
+      expiresAt: input.expiresAt,
       decidedAt: null,
       executedAt: null,
     }
     this.calls.set(call.id, call)
-    return call
+    if (input.idempotencyKey) this.idempotency.set(`${input.userId}:${input.idempotencyKey}`, call.id)
+    return { call, reused: false }
+  }
+
+  async findCallByIdempotency(userId: string, key: string): Promise<ToolCall | null> {
+    const id = this.idempotency.get(`${userId}:${key}`)
+    return id ? (this.calls.get(id) ?? null) : null
   }
 
   async getCall(id: string, userId: string): Promise<ToolCall | null> {
@@ -143,13 +161,30 @@ export class MemoryConnections implements ConnectionsStore, AuthStateStore {
   async decideCall(
     id: string,
     userId: string,
-    status: 'pending' | 'rejected',
+    decision: 'approve' | 'reject',
     approver: string,
     now: string,
+    fingerprint: string,
   ): Promise<ToolCall | null> {
     const call = await this.getCall(id, userId)
     if (!call || call.status !== 'pending') return null
-    const next: ToolCall = { ...call, status, decidedBy: approver, decidedAt: now }
+    if (call.fingerprint !== fingerprint) return null
+    if (call.expiresAt && Date.parse(call.expiresAt) <= Date.parse(now)) return null
+    const next: ToolCall = {
+      ...call,
+      status: decision === 'approve' ? 'executing' : 'rejected',
+      decidedBy: approver,
+      decidedAt: now,
+    }
+    this.calls.set(id, next)
+    return next
+  }
+
+  async expireCall(id: string, userId: string, now: string): Promise<ToolCall | null> {
+    const call = await this.getCall(id, userId)
+    if (!call || call.status !== 'pending') return null
+    if (!call.expiresAt || Date.parse(call.expiresAt) > Date.parse(now)) return null
+    const next: ToolCall = { ...call, status: 'expired', error: 'approval_expired', decidedAt: now }
     this.calls.set(id, next)
     return next
   }
@@ -163,7 +198,7 @@ export class MemoryConnections implements ConnectionsStore, AuthStateStore {
   ): Promise<ToolCall | null> {
     const call = this.calls.get(id)
     if (!call) return null
-    if (call.status !== 'pending' && call.status !== 'executed') return null
+    if (call.status !== 'executing') return null
     const next: ToolCall = { ...call, status, result, error, executedAt: now }
     this.calls.set(id, next)
     return next
@@ -181,16 +216,18 @@ export class MemoryConnections implements ConnectionsStore, AuthStateStore {
     this.states.set(pending.state, { ...pending, consumedAt: null })
   }
 
-  async consume(state: string, userId: string, now: string): Promise<PendingState | null> {
+  async consume(state: string, userId: string, sessionBinding: string, now: string): Promise<PendingState | null> {
     const row = this.states.get(state)
-    if (!row || row.userId !== userId || row.consumedAt || Date.parse(row.expiresAt) <= Date.parse(now)) return null
+    if (!row || row.userId !== userId || row.sessionBinding !== sessionBinding) return null
+    if (row.consumedAt || Date.parse(row.expiresAt) <= Date.parse(now)) return null
     this.states.set(state, { ...row, consumedAt: now })
     return {
       state: row.state,
       integrationId: row.integrationId,
       userId: row.userId,
       projectId: row.projectId,
-      codeVerifier: row.codeVerifier,
+      sealedVerifier: row.sealedVerifier,
+      sessionBinding: row.sessionBinding,
       redirectUri: row.redirectUri,
       expiresAt: row.expiresAt,
     }

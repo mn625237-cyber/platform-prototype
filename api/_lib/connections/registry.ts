@@ -22,6 +22,24 @@ const arg = (name: string, required = true, hint = ''): ToolArg => ({ name, requ
 
 export const TOOLS: readonly ToolSpec[] = [
   {
+    id: 'vercel.connection.probe',
+    integrationId: 'vercel',
+    scope: 'identity:read',
+    risk: 'read',
+    title: 'فحص اتصال Vercel',
+    args: [],
+    maxChars: 800,
+  },
+  {
+    id: 'neon.connection.probe',
+    integrationId: 'neon',
+    scope: 'identity:read',
+    risk: 'read',
+    title: 'فحص اتصال Neon',
+    args: [],
+    maxChars: 800,
+  },
+  {
     id: 'vercel.projects.list',
     integrationId: 'vercel',
     scope: 'deployments:read',
@@ -166,6 +184,11 @@ export const TOOLS: readonly ToolSpec[] = [
     maxChars: 1000,
   },
 ]
+
+/** The one declared way to prove a connection works. */
+export function probeToolFor(integrationId: string): ToolSpec | null {
+  return TOOLS.find((tool) => tool.integrationId === integrationId && tool.id.endsWith('.connection.probe')) ?? null
+}
 
 export function findTool(id: string): ToolSpec | null {
   return TOOLS.find((tool) => tool.id === id) ?? null

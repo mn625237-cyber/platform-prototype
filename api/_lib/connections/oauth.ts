@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import type { IntegrationId } from '../integrations/catalog.js'
+import { encryptionSecrets, openSecret, sealSecret, verifierAad } from './crypto.js'
 import type { HttpFetch } from './types.js'
 
 /**
@@ -22,9 +23,33 @@ export type PendingState = {
   readonly integrationId: IntegrationId
   readonly userId: string
   readonly projectId: string | null
-  readonly codeVerifier: string
+  /** Sealed with AES-256-GCM and bound to (user, state): never stored in the clear. */
+  readonly sealedVerifier: string
+  /** Fingerprint of the login session that started the flow. */
+  readonly sessionBinding: string
   readonly redirectUri: string
   readonly expiresAt: string
+}
+
+/** The verifier is secret material: it is sealed for the row it belongs to. */
+export function sealVerifier(
+  verifier: string,
+  env: Record<string, string | undefined>,
+  userId: string,
+  state: string,
+): string | null {
+  const secrets = encryptionSecrets(env)
+  if (secrets.length === 0) return null
+  return sealSecret(verifier, secrets[0], verifierAad(userId, state))
+}
+
+export function openVerifier(
+  sealed: string,
+  env: Record<string, string | undefined>,
+  userId: string,
+  state: string,
+): string | null {
+  return openSecret(sealed, encryptionSecrets(env), verifierAad(userId, state))
 }
 
 export interface AuthStateStore {
@@ -34,7 +59,7 @@ export interface AuthStateStore {
    * expires. A stranger's attempt matches no row, so it neither succeeds nor
    * burns the state the real session is still using.
    */
-  consume(state: string, userId: string, now: string): Promise<PendingState | null>
+  consume(state: string, userId: string, sessionBinding: string, now: string): Promise<PendingState | null>
 }
 
 export const STATE_TTL_SECONDS = 10 * 60
@@ -149,16 +174,19 @@ export function sqlStateStore(sql: (strings: TemplateStringsArray, ...values: un
   return {
     async insert(pending, now) {
       await sql`
-        INSERT INTO oauth_states (state, integration_id, user_id, project_id, code_verifier, redirect_uri, created_at, expires_at)
+        INSERT INTO oauth_states (state, integration_id, user_id, project_id, code_verifier_sealed,
+                                  session_binding, redirect_uri, created_at, expires_at)
         VALUES (${pending.state}, ${pending.integrationId}, ${pending.userId}, ${pending.projectId},
-                ${pending.codeVerifier}, ${pending.redirectUri}, ${now}, ${pending.expiresAt})
+                ${pending.sealedVerifier}, ${pending.sessionBinding}, ${pending.redirectUri}, ${now}, ${pending.expiresAt})
       `
     },
-    async consume(state, userId, now) {
+    async consume(state, userId, sessionBinding, now) {
       const rows = (await sql`
         UPDATE oauth_states SET consumed_at = ${now}
-        WHERE state = ${state} AND user_id = ${userId} AND consumed_at IS NULL AND expires_at > ${now}
-        RETURNING state, integration_id, user_id, project_id, code_verifier, redirect_uri, expires_at
+        WHERE state = ${state} AND user_id = ${userId} AND session_binding = ${sessionBinding}
+          AND consumed_at IS NULL AND expires_at > ${now}
+        RETURNING state, integration_id, user_id, project_id, code_verifier_sealed, session_binding,
+                  redirect_uri, expires_at
       `) as Array<Record<string, unknown>>
       const row = rows[0]
       if (!row) return null
@@ -167,7 +195,8 @@ export function sqlStateStore(sql: (strings: TemplateStringsArray, ...values: un
         integrationId: row.integration_id as IntegrationId,
         userId: String(row.user_id),
         projectId: (row.project_id as string | null) ?? null,
-        codeVerifier: String(row.code_verifier),
+        sealedVerifier: String(row.code_verifier_sealed),
+        sessionBinding: String(row.session_binding),
         redirectUri: String(row.redirect_uri),
         expiresAt: String(row.expires_at),
       }

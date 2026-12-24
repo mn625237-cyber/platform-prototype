@@ -33,7 +33,8 @@ function toConnection(row: Row): Connection {
 function toCall(row: Row): ToolCall {
   return {
     id: String(row.id),
-    connectionId: String(row.connection_id),
+    connectionId: row.connection_id ? String(row.connection_id) : null,
+    integrationId: String(row.integration_id),
     userId: String(row.user_id),
     projectId: (row.project_id as string | null) ?? null,
     tool: String(row.tool),
@@ -44,8 +45,11 @@ function toCall(row: Row): ToolCall {
     args: row.args ?? null,
     result: row.result ?? null,
     error: (row.error as string | null) ?? null,
+    fingerprint: row.fingerprint ? String(row.fingerprint) : '',
+    idempotencyKey: (row.idempotency_key as string | null) ?? null,
     decidedBy: (row.decided_by as string | null) ?? null,
     createdAt: String(row.created_at),
+    expiresAt: row.expires_at ? String(row.expires_at) : null,
     decidedAt: row.decided_at ? String(row.decided_at) : null,
     executedAt: row.executed_at ? String(row.executed_at) : null,
   }
@@ -89,15 +93,16 @@ export function sqlConnectionsStore(sql: SqlLike): ConnectionsStore {
     },
     async upsert(input: NewConnection) {
       const rows = (await sql`
-        INSERT INTO connections (user_id, project_id, integration_id, label, status, auth_kind, granted_scopes, account_label, updated_at)
+        INSERT INTO connections (user_id, project_id, integration_id, label, status, auth_kind, granted_scopes, account_label, approval_policy, updated_at)
         VALUES (${input.userId}, ${input.projectId}, ${input.integrationId}, ${input.label}, ${input.status},
-                ${input.authKind}, ${input.grantedScopes}, ${input.accountLabel}, ${input.now})
+                ${input.authKind}, ${input.grantedScopes}, ${input.accountLabel}, ${input.approvalPolicy}, ${input.now})
         ON CONFLICT (user_id, integration_id, COALESCE(project_id, '')) DO UPDATE SET
           label = EXCLUDED.label,
           status = EXCLUDED.status,
           auth_kind = EXCLUDED.auth_kind,
           granted_scopes = EXCLUDED.granted_scopes,
           account_label = EXCLUDED.account_label,
+          approval_policy = EXCLUDED.approval_policy,
           last_error = NULL,
           updated_at = EXCLUDED.updated_at
         RETURNING id, user_id, project_id, integration_id, label, status, auth_kind, granted_scopes,
@@ -163,28 +168,68 @@ export function sqlConnectionsStore(sql: SqlLike): ConnectionsStore {
     },
     async insertCall(input: NewCall) {
       const rows = (await sql`
-        INSERT INTO tool_calls (connection_id, user_id, project_id, tool, scope, risk, status, actor, args, created_at)
-        VALUES (${input.connectionId}, ${input.userId}, ${input.projectId}, ${input.tool}, ${input.scope},
-                ${input.risk}, ${input.status}, ${input.actor}, ${JSON.stringify(input.args ?? null)}::jsonb, ${input.now})
-        RETURNING id, connection_id, user_id, project_id, tool, scope, risk, status, actor, args, result, error,
-                  decided_by, created_at, decided_at, executed_at
+        INSERT INTO tool_calls (connection_id, integration_id, user_id, project_id, tool, scope, risk, status,
+                                actor, args, fingerprint, idempotency_key, expires_at, created_at)
+        VALUES (${input.connectionId}, ${input.integrationId}, ${input.userId}, ${input.projectId}, ${input.tool},
+                ${input.scope}, ${input.risk}, ${input.status}, ${input.actor},
+                ${JSON.stringify(input.args ?? null)}::jsonb, ${input.fingerprint}, ${input.idempotencyKey},
+                ${input.expiresAt}, ${input.now})
+        ON CONFLICT (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+        RETURNING id, connection_id, integration_id, user_id, project_id, tool, scope, risk, status, actor,
+               args, result, error, fingerprint, idempotency_key, decided_by, created_at, expires_at,
+               decided_at, executed_at
       `) as Row[]
-      return toCall(rows[0])
+      if (rows[0]) return { call: toCall(rows[0]), reused: false }
+      // The key already existed: return that row instead of creating a second one.
+      const existing = input.idempotencyKey
+        ? ((await sql`
+            SELECT id, connection_id, integration_id, user_id, project_id, tool, scope, risk, status, actor,
+               args, result, error, fingerprint, idempotency_key, decided_by, created_at, expires_at,
+               decided_at, executed_at FROM tool_calls
+            WHERE user_id = ${input.userId} AND idempotency_key = ${input.idempotencyKey}
+          `) as Row[])
+        : []
+      return { call: toCall(existing[0]), reused: true }
     },
     async getCall(id, userId) {
       const rows = (await sql`
-        SELECT id, connection_id, user_id, project_id, tool, scope, risk, status, actor, args, result, error,
-               decided_by, created_at, decided_at, executed_at
-        FROM tool_calls WHERE id = ${id} AND user_id = ${userId}
+        SELECT id, connection_id, integration_id, user_id, project_id, tool, scope, risk, status, actor,
+               args, result, error, fingerprint, idempotency_key, decided_by, created_at, expires_at,
+               decided_at, executed_at FROM tool_calls WHERE id = ${id} AND user_id = ${userId}
       `) as Row[]
       return rows[0] ? toCall(rows[0]) : null
     },
-    async decideCall(id, userId, status, approver, now) {
+    async findCallByIdempotency(userId, key) {
       const rows = (await sql`
-        UPDATE tool_calls SET status = ${status}, decided_by = ${approver}, decided_at = ${now}
+        SELECT id, connection_id, integration_id, user_id, project_id, tool, scope, risk, status, actor,
+               args, result, error, fingerprint, idempotency_key, decided_by, created_at, expires_at,
+               decided_at, executed_at FROM tool_calls
+        WHERE user_id = ${userId} AND idempotency_key = ${key}
+      `) as Row[]
+      return rows[0] ? toCall(rows[0]) : null
+    },
+    async decideCall(id, userId, decision, approver, now, fingerprint) {
+      const target = decision === 'approve' ? 'executing' : 'rejected'
+      const rows = (await sql`
+        UPDATE tool_calls SET status = ${target}, decided_by = ${approver}, decided_at = ${now}
+        WHERE id = ${id} AND user_id = ${userId}
+          AND status = 'pending'
+          AND fingerprint = ${fingerprint}
+          AND (expires_at IS NULL OR expires_at > ${now})
+        RETURNING id, connection_id, integration_id, user_id, project_id, tool, scope, risk, status, actor,
+               args, result, error, fingerprint, idempotency_key, decided_by, created_at, expires_at,
+               decided_at, executed_at
+      `) as Row[]
+      return rows[0] ? toCall(rows[0]) : null
+    },
+    async expireCall(id, userId, now) {
+      const rows = (await sql`
+        UPDATE tool_calls SET status = 'expired', error = 'approval_expired', decided_at = ${now}
         WHERE id = ${id} AND user_id = ${userId} AND status = 'pending'
-        RETURNING id, connection_id, user_id, project_id, tool, scope, risk, status, actor, args, result, error,
-                  decided_by, created_at, decided_at, executed_at
+          AND expires_at IS NOT NULL AND expires_at <= ${now}
+        RETURNING id, connection_id, integration_id, user_id, project_id, tool, scope, risk, status, actor,
+               args, result, error, fingerprint, idempotency_key, decided_by, created_at, expires_at,
+               decided_at, executed_at
       `) as Row[]
       return rows[0] ? toCall(rows[0]) : null
     },
@@ -192,17 +237,19 @@ export function sqlConnectionsStore(sql: SqlLike): ConnectionsStore {
       const rows = (await sql`
         UPDATE tool_calls SET status = ${status}, result = ${JSON.stringify(result ?? null)}::jsonb,
                error = ${error}, executed_at = ${now}
-        WHERE id = ${id} AND status IN ('pending', 'executed')
-        RETURNING id, connection_id, user_id, project_id, tool, scope, risk, status, actor, args, result, error,
-                  decided_by, created_at, decided_at, executed_at
+        WHERE id = ${id} AND status = 'executing'
+        RETURNING id, connection_id, integration_id, user_id, project_id, tool, scope, risk, status, actor,
+               args, result, error, fingerprint, idempotency_key, decided_by, created_at, expires_at,
+               decided_at, executed_at
       `) as Row[]
       return rows[0] ? toCall(rows[0]) : null
     },
     async listCalls(userId, projectId, limit) {
       const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit)))
       const rows = (await sql`
-        SELECT id, connection_id, user_id, project_id, tool, scope, risk, status, actor, args, result, error,
-               decided_by, created_at, decided_at, executed_at
+        SELECT id, connection_id, integration_id, user_id, project_id, tool, scope, risk, status, actor,
+               args, result, error, fingerprint, idempotency_key, decided_by, created_at, expires_at,
+               decided_at, executed_at
         FROM tool_calls
         WHERE user_id = ${userId} AND (${projectId ?? null}::text IS NULL OR project_id = ${projectId ?? null})
         ORDER BY created_at DESC

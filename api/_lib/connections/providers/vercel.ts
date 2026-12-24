@@ -147,6 +147,13 @@ export async function runVercelTool(
         if (status < 200 || status >= 300 || !json) return { ok: false, error: 'provider_rejected', status }
         return { ok: true, data: shapeDeployment(json) }
       }
+      case 'vercel.connection.probe': {
+        const probe = await probeVercel(ctx)
+        if (probe.ok) return { ok: true, data: { provider: 'vercel', account: probe.account, scope: 'identity:read' } }
+        // 401/403 is a rejected credential, not a broken endpoint.
+        const rejected = probe.status === 401 || probe.status === 403
+        return { ok: false, error: rejected ? 'unauthorized' : 'provider_rejected', status: probe.status }
+      }
       case 'vercel.project.promote': {
         const project = encodeURIComponent(str(args.project))
         const deployment = encodeURIComponent(str(args.deployment))
