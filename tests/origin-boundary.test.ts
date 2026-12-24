@@ -128,13 +128,15 @@ test('every write handler in the repo applies the strict origin guard', () => {
   assert.deepEqual(unguarded.map((file) => file.slice(file.indexOf('/api/'))), [])
 })
 
-test('the deferred entry still describes a real file and a real guard', () => {
+test('a deferred entry names a real file that still carries a guard', () => {
+  // Two legal states: the branch that rewrites the file has not merged, so it
+  // keeps the documented permissive guard, or it merged with the strict one. A
+  // file with no guard at all is what this refuses.
   for (const [file, reason] of DEFERRED) {
     const source = readFileSync(new URL(file, import.meta.url), 'utf8')
     assert.match(source, /export async function POST/, file)
     assert.ok(reason.length > 0)
-    // Until #2 lands it keeps the documented permissive guard, not none at all.
-    assert.match(source, /originOk\(req\)/, file)
+    assert.match(source, /originOk\(req\)|originOkStrict\(req\)/, `${file} lost its origin guard`)
   }
 })
 
