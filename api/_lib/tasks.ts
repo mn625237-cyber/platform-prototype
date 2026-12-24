@@ -1,4 +1,5 @@
 import { getSql, type Sql } from './db.js'
+import { safeMessage } from './redact.js'
 import { claimUnconfirmedNotice } from './task-notice.js'
 import { CANCEL_STILL_RUNNING_MESSAGE, CANCEL_UNPROVEN_MESSAGE } from './task-cancel.js'
 import { probeTaskCommand } from './sandbox-probe.js'
@@ -124,6 +125,8 @@ export async function markRunUnconfirmed(params: {
   taskId: string
   errorMessage: string
   checkpoint: unknown
+  /** Why reconciliation held the row; stored with the notice. */
+  audit?: Record<string, unknown>
   /** Injectable for tests; defaults to the real connection. */
   sql?: Sql
 }): Promise<boolean> {
@@ -220,7 +223,9 @@ async function reservingIndex(): Promise<'ready' | 'unsupported' | 'unknown'> {
         where: 'tasks/claim-stop',
         kind: 'index_probe_failed',
         name: e instanceof Error ? e.name : typeof e,
-        message: e instanceof Error ? e.message.slice(0, 160) : '',
+        // Retained logs are a distribution channel too: a driver message can quote
+        // the connection string.
+        message: safeMessage(e, '').slice(0, 160),
         ts: Date.now(),
       }),
     )

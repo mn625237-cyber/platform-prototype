@@ -9,6 +9,7 @@ import {
   updateTaskStatus,
 } from '../../_lib/tasks.js'
 import { redactSecrets } from '../../_lib/redact.js'
+import { safeMessage } from '../../_lib/redact.js'
 import { classifyAgentResult } from '../../_lib/agent-result.js'
 import { buildRunFailure } from '../../_lib/agent-diagnostics.js'
 import { runExitProof } from '../../_lib/run-exit.js'
@@ -48,6 +49,7 @@ import {
   classifyCommandLookupError,
   decideRunAction,
   type CommandRead,
+  type ExecBinding,
   type SandboxRead,
 } from '../../_lib/run-observation.js'
 import { getSql } from '../../_lib/db.js'
@@ -85,6 +87,17 @@ function commandExitProofFrom(
     exitCode: cmdStatus.exitCode ?? null,
     running: cmdStatus.running,
   })
+}
+
+/**
+ * The evidence that ties an observed exec to this task.
+ *
+ * A sandbox command is addressed as `/v2/sandboxes/sessions/<sessionId>/cmd/<cmdId>`,
+ * so `commandId` alone identifies nothing across sandboxes: the pair written into
+ * the checkpoint at launch is the binding, and a missing half means no binding.
+ */
+function execBinding(checkpoint: Checkpoint): ExecBinding {
+  return checkpoint.sandboxName && checkpoint.commandId ? 'sandbox_command' : 'none'
 }
 
 /** Every provider credential the client may echo, for redaction only. */
@@ -155,6 +168,9 @@ async function settleUnreadableRun(params: {
   const action = decideRunAction({
     command: params.command,
     sandbox: params.sandbox,
+    // The binding is the pair recorded at launch: the sandbox that minted the
+    // command and the command itself. One without the other binds nothing.
+    binding: execBinding(params.checkpoint),
     timeoutExpired: params.timeoutExpired,
   })
 
@@ -189,6 +205,14 @@ async function settleUnreadableRun(params: {
       taskId: params.taskId,
       errorMessage: message,
       checkpoint: params.checkpoint,
+      // An auditable record of what was observed and why nothing closed the row.
+      audit: {
+        reason: action.reason,
+        observed: params.command,
+        sandbox: params.sandbox,
+        timeoutExpired: params.timeoutExpired,
+        at: new Date().toISOString(),
+      },
     })
     if (first) {
       await addMessage({ projectId: params.projectId, taskId: params.taskId, role: 'system', text: message })
@@ -379,6 +403,7 @@ const session = await getSessionFromRequest(req)
             taskId,
             errorMessage: STOP_UNCONFIRMED_MESSAGE,
             checkpoint,
+            audit: { reason: 'timeout_expired', observed: 'unknown', sandbox: 'unknown', at: new Date().toISOString() },
           })
           errorMessage = STOP_UNCONFIRMED_MESSAGE
           if (first) {
@@ -795,6 +820,6 @@ const session = await getSessionFromRequest(req)
       })),
     })
   } catch (e) {
-    return serverError(e instanceof Error ? e.message : 'Task fetch failed')
+    return serverError(safeMessage(e, 'Task fetch failed'))
   }
 }
