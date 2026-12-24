@@ -79,9 +79,26 @@ test('the audit log survives a disconnect, and the secret does not', () => {
 
 test('an approval is bound to one operation and one deadline', () => {
   assert.match(HARDENING, /ADD COLUMN IF NOT EXISTS fingerprint TEXT/)
-  assert.match(HARDENING, /ALTER COLUMN fingerprint SET NOT NULL/)
   assert.match(HARDENING, /ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ/)
-  assert.match(HARDENING, /WHERE status = 'pending'/)
+  // History keeps NULL; a live row must be complete.
+  assert.ok(!/ALTER COLUMN fingerprint SET NOT NULL/.test(HARDENING))
+  assert.match(HARDENING, /tool_calls_live_binding_check/)
+  assert.match(HARDENING, /status NOT IN \('pending', 'executing'\)/)
+})
+
+test('no legacy value is invented, and no legacy approval survives', () => {
+  assert.ok(!/md5\(/i.test(HARDENING), 'a fingerprint is never fabricated')
+  assert.ok(!/fingerprint\s*=\s*(md5|encode|\$\$)/i.test(HARDENING), 'no fingerprint is computed for history')
+  assert.ok(!/SET[^;]*\bfingerprint\s*=/i.test(HARDENING), 'no update writes a fingerprint column')
+  assert.match(HARDENING, /UPDATE tool_calls\s+SET status = 'expired',\s+error = 'approval_superseded_by_hardening'/)
+  assert.match(HARDENING, /decided_by = 'migration:006'/)
+  assert.match(HARDENING, /WHERE status = 'pending' AND fingerprint IS NULL/)
+  // The status list must accept `expired` before the update that writes it.
+  assert.ok(
+    HARDENING.indexOf("CHECK (status IN ('pending', 'executing'") <
+      HARDENING.indexOf("SET status = 'expired',"),
+    'the constraint that allows `expired` must come first',
+  )
 })
 
 test('an idempotency key is unique per user, so a retry cannot run twice', () => {
@@ -92,8 +109,10 @@ test('an idempotency key is unique per user, so a retry cannot run twice', () =>
 test('the oauth verifier is sealed and bound to a session, never stored in the clear', () => {
   assert.match(HARDENING, /ADD COLUMN IF NOT EXISTS code_verifier_sealed TEXT/)
   assert.match(HARDENING, /ADD COLUMN IF NOT EXISTS session_binding TEXT/)
-  assert.match(HARDENING, /ALTER COLUMN session_binding SET NOT NULL/)
   assert.match(HARDENING, /DROP COLUMN IF EXISTS code_verifier/)
+  // Old flows are closed, not relabelled; live ones must be complete.
+  assert.match(HARDENING, /UPDATE oauth_states\s+SET consumed_at = COALESCE\(consumed_at, now\(\)\)/)
+  assert.match(HARDENING, /oauth_states_live_binding_check/)
 })
 
 test('writes are off by default at the data layer', () => {

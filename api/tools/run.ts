@@ -14,6 +14,14 @@ import { runTool } from '../_lib/connections/gateway.js'
 
 export const config = { runtime: 'nodejs' as const }
 
+/** A policy refusal is "forbidden"; a key clash is a conflict the caller must resolve. */
+function statusFor(reason: string): number {
+  const forbidden = ['policy_blocks_writes', 'write_tools_disabled', 'policy_changed_to_deny_writes']
+  if (forbidden.includes(reason)) return 403
+  if (reason === 'idempotency_key_conflict' || reason === 'idempotency_in_flight') return 409
+  return 409
+}
+
 export async function POST(req: Request): Promise<Response> {
   return await handleToolRun(req, liveConnectionDeps())
 }
@@ -58,12 +66,7 @@ export async function handleToolRun(req: Request, deps: ConnectionRouteDeps): Pr
     if (outcome.kind === 'pending') {
       return json({ status: 'pending_approval', call: outcome.call, replay: outcome.replay ?? false }, { status: 202 })
     }
-    const status =
-      outcome.reason === 'unknown_connection'
-        ? 404
-        : outcome.reason === 'policy_blocks_writes' || outcome.reason === 'write_tools_disabled'
-          ? 403
-          : 409
+    const status = outcome.reason === 'unknown_connection' ? 404 : statusFor(outcome.reason)
     return json({ status: 'refused', reason: outcome.reason, call: outcome.call }, { status })
   } catch (e) {
     return serverError(safeMessage(e, 'Failed to run the tool'))

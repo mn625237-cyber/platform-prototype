@@ -45,7 +45,7 @@ function toCall(row: Row): ToolCall {
     args: row.args ?? null,
     result: row.result ?? null,
     error: (row.error as string | null) ?? null,
-    fingerprint: String(row.fingerprint),
+    fingerprint: row.fingerprint ? String(row.fingerprint) : '',
     idempotencyKey: (row.idempotency_key as string | null) ?? null,
     decidedBy: (row.decided_by as string | null) ?? null,
     createdAt: String(row.created_at),

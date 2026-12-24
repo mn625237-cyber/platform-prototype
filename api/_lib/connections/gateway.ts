@@ -52,6 +52,9 @@ async function openCredential(deps: GatewayDeps, connection: Connection): Promis
 function outcomeOfExisting(call: ToolCall): RunOutcome {
   if (call.status === 'executed') return { kind: 'executed', call, data: call.result, replay: true }
   if (call.status === 'pending') return { kind: 'pending', call, replay: true }
+  // A duplicate that arrives while the first run is still talking to the provider
+  // did not fail and is not a replay yet: it is in flight, and a retry will find it.
+  if (call.status === 'executing') return { kind: 'refused', reason: 'idempotency_in_flight', call }
   return { kind: 'refused', reason: `idempotent_replay_${call.status}`, call }
 }
 
@@ -61,8 +64,17 @@ async function execute(
   call: ToolCall,
   tool: ToolSpec,
 ): Promise<RunOutcome> {
-  const credential = await openCredential(deps, connection)
   const at = deps.now().toISOString()
+  // A write is checked against the policy as it stands *now*, not as it stood
+  // when the approval was requested. The owner may have narrowed it since.
+  if (tool.risk !== 'read') {
+    const current = await deps.store.get(connection.id, connection.userId)
+    if (!current || current.approvalPolicy === 'deny_writes' || !writeToolsEnabled(deps.env)) {
+      const refused = await deps.store.finishCall(call.id, 'refused', null, 'policy_deny_writes', at)
+      return { kind: 'refused', reason: 'policy_changed_to_deny_writes', call: refused ?? call }
+    }
+  }
+  const credential = await openCredential(deps, connection)
   if (!credential) {
     const failed = await deps.store.finishCall(call.id, 'failed', null, 'credential_unavailable', at)
     return { kind: 'refused', reason: 'credential_unavailable', call: failed ?? call }
@@ -158,7 +170,14 @@ export async function runTool(
 
   if (idempotencyKey) {
     const existing = await deps.store.findCallByIdempotency(input.userId, idempotencyKey)
-    if (existing) return outcomeOfExisting(existing)
+    if (existing) {
+      // The same key for a different operation is a conflict, never a replay:
+      // returning another call's result would answer a question nobody asked.
+      if (!sameFingerprint(existing.fingerprint, fingerprint)) {
+        return { kind: 'refused', reason: 'idempotency_key_conflict', call: existing }
+      }
+      return outcomeOfExisting(existing)
+    }
   }
 
   const verdict = policyVerdict(connection.approvalPolicy, tool.risk)
@@ -181,8 +200,14 @@ export async function runTool(
     expiresAt,
     now: at,
   })
-  // Lost the race against the same idempotency key: report what the first run did.
-  if (inserted.reused) return outcomeOfExisting(inserted.call)
+  // Lost the race against the same idempotency key: report what the first run did,
+  // but only if it was the same operation.
+  if (inserted.reused) {
+    if (!sameFingerprint(inserted.call.fingerprint, fingerprint)) {
+      return { kind: 'refused', reason: 'idempotency_key_conflict', call: inserted.call }
+    }
+    return outcomeOfExisting(inserted.call)
+  }
   if (verdict === 'ask') return { kind: 'pending', call: inserted.call }
   return await execute(deps, connection, inserted.call, tool)
 }

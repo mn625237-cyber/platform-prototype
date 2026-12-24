@@ -579,3 +579,62 @@ test('a replayed callback is refused, and a callback from another session is ref
   assert.equal(connection.status, 'connected')
   assert.match(store.credentials.get(connection.id) ?? '', /^v2\./)
 })
+
+test('the run route answers 409 when one key is reused for another operation', async () => {
+  const store = new MemoryConnections()
+  const connection = await connected(store, ['deployments:read'])
+  const log: string[] = []
+  const d = deps(store, { fetchLog: log })
+  const session = await cookie()
+  const first = await handleToolRun(
+    request('/api/tools/run', {
+      method: 'POST',
+      session,
+      body: { connectionId: connection.id, toolId: 'vercel.projects.list', args: { limit: 5 }, idempotencyKey: 'k' },
+    }),
+    d,
+  )
+  assert.equal(first.status, 200)
+  const reused = await handleToolRun(
+    request('/api/tools/run', {
+      method: 'POST',
+      session,
+      body: { connectionId: connection.id, toolId: 'vercel.projects.list', args: { limit: 50 }, idempotencyKey: 'k' },
+    }),
+    d,
+  )
+  assert.equal(reused.status, 409)
+  assert.equal((await payload(reused)).reason, 'idempotency_key_conflict')
+  assert.equal(log.filter((url) => url.includes('/v10/projects')).length, 1)
+})
+
+test('the decide route refuses an approval after the policy was narrowed', async () => {
+  const store = new MemoryConnections()
+  const connection = await connected(store, ['deployments:cancel'])
+  const log: string[] = []
+  const d = deps(store, { fetchLog: log })
+  const session = await cookie()
+  const asked = await handleToolRun(
+    request('/api/tools/run', {
+      method: 'POST',
+      session,
+      body: { connectionId: connection.id, toolId: 'vercel.deployment.cancel', args: { deployment: 'dpl_1' } },
+    }),
+    d,
+  )
+  assert.equal(asked.status, 202)
+  const pending = (await payload(asked)).call as Row
+  await store.update(connection.id, 'user-1', { approvalPolicy: 'deny_writes' })
+
+  const decided = await handleCallDecide(
+    request(`/api/tools/calls/${String(pending.id)}/decide`, {
+      method: 'POST',
+      session,
+      body: { decision: 'approve', fingerprint: String(pending.fingerprint) },
+    }),
+    d,
+  )
+  assert.equal(decided.status, 409)
+  assert.equal((await payload(decided)).reason, 'policy_changed_to_deny_writes')
+  assert.equal(log.filter((url) => url.includes('/v12/deployments/')).length, 0)
+})

@@ -17,6 +17,7 @@ export class MemoryConnections implements ConnectionsStore, AuthStateStore {
   readonly credentials = new Map<string, string>()
   readonly calls = new Map<string, ToolCall>()
   readonly states = new Map<string, PendingState & { consumedAt: string | null }>()
+  private readonly idempotency = new Map<string, string>()
   private seq = 0
 
   async list(userId: string, projectId: string | null): Promise<Connection[]> {
@@ -114,8 +115,10 @@ export class MemoryConnections implements ConnectionsStore, AuthStateStore {
   }
 
   async insertCall(input: NewCall): Promise<{ call: ToolCall; reused: boolean }> {
+    // Check and claim in one synchronous step: no await separates them, so a
+    // parallel duplicate cannot slip through. This mirrors the partial unique index.
     if (input.idempotencyKey) {
-      const existing = await this.findCallByIdempotency(input.userId, input.idempotencyKey)
+      const existing = this.calls.get(this.idempotency.get(`${input.userId}:${input.idempotencyKey}`) ?? '')
       if (existing) return { call: existing, reused: true }
     }
     const call: ToolCall = {
@@ -141,11 +144,13 @@ export class MemoryConnections implements ConnectionsStore, AuthStateStore {
       executedAt: null,
     }
     this.calls.set(call.id, call)
+    if (input.idempotencyKey) this.idempotency.set(`${input.userId}:${input.idempotencyKey}`, call.id)
     return { call, reused: false }
   }
 
   async findCallByIdempotency(userId: string, key: string): Promise<ToolCall | null> {
-    return [...this.calls.values()].find((call) => call.userId === userId && call.idempotencyKey === key) ?? null
+    const id = this.idempotency.get(`${userId}:${key}`)
+    return id ? (this.calls.get(id) ?? null) : null
   }
 
   async getCall(id: string, userId: string): Promise<ToolCall | null> {

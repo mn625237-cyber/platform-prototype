@@ -541,3 +541,111 @@ test('disconnecting keeps the audit trail and detaches it from the connection', 
   assert.equal(audit[0].integrationId, 'vercel')
   assert.equal(store.credentials.has(connection.id), false, 'the secret does not outlive it')
 })
+
+test('narrowing the policy after the request refuses the approval, and sends nothing', async () => {
+  const { store, calls, deps } = setup()
+  const connection = await connect(store, { scopes: ['deployments:cancel'], policy: 'auto_read' })
+  const asked = await runTool(deps, {
+    userId: USER,
+    connectionId: connection.id,
+    toolId: 'vercel.deployment.cancel',
+    args: { deployment: 'dpl_1' },
+    actor: 'agent',
+    projectId: null,
+  })
+  assert.equal(asked.kind, 'pending')
+  if (asked.kind !== 'pending') return
+
+  // The owner changes their mind while the approval is on screen.
+  await store.update(connection.id, USER, { approvalPolicy: 'deny_writes' })
+
+  const outcome = await decideToolCall(deps, approveInput(asked.call.id, asked.call.fingerprint))
+  assert.equal(outcome.kind, 'refused')
+  assert.equal(outcome.reason, 'policy_changed_to_deny_writes')
+  assert.equal(calls.length, 0, 'the old approval cannot outlive the new policy')
+  const row = await store.getCall(asked.call.id, USER)
+  assert.equal(row?.status, 'refused')
+  assert.equal(row?.error, 'policy_deny_writes')
+})
+
+test('a read approved under always_ask still needs its fingerprint, and policy does not block reads', async () => {
+  const { store, deps } = setup(() => ({ status: 200, body: { projects: [] } }))
+  const connection = await connect(store, { policy: 'always_ask' })
+  const asked = await runTool(deps, {
+    userId: USER,
+    connectionId: connection.id,
+    toolId: 'vercel.projects.list',
+    args: {},
+    actor: 'agent',
+    projectId: null,
+  })
+  assert.equal(asked.kind, 'pending')
+  if (asked.kind !== 'pending') return
+  await store.update(connection.id, USER, { approvalPolicy: 'deny_writes' })
+  const outcome = await decideToolCall(deps, approveInput(asked.call.id, asked.call.fingerprint))
+  assert.equal(outcome.kind, 'executed', 'deny_writes blocks writes, not reads')
+})
+
+test('the same key for a different operation is a conflict, not a replay', async () => {
+  const { store, calls, deps } = setup(() => ({ status: 200, body: { projects: [] } }))
+  const connection = await connect(store, { scopes: ['deployments:read'] })
+  const first = await runTool(deps, {
+    userId: USER,
+    connectionId: connection.id,
+    toolId: 'vercel.projects.list',
+    args: { limit: 5 },
+    actor: 'user',
+    projectId: null,
+    idempotencyKey: 'shared',
+  })
+  assert.equal(first.kind, 'executed')
+
+  const otherArgs = await runTool(deps, {
+    userId: USER,
+    connectionId: connection.id,
+    toolId: 'vercel.projects.list',
+    args: { limit: 50 },
+    actor: 'user',
+    projectId: null,
+    idempotencyKey: 'shared',
+  })
+  assert.equal(otherArgs.kind, 'refused')
+  assert.equal(otherArgs.reason, 'idempotency_key_conflict')
+
+  const otherTool = await runTool(deps, {
+    userId: USER,
+    connectionId: connection.id,
+    toolId: 'vercel.deployments.list',
+    args: {},
+    actor: 'user',
+    projectId: null,
+    idempotencyKey: 'shared',
+  })
+  assert.equal(otherTool.kind, 'refused')
+  assert.equal(otherTool.reason, 'idempotency_key_conflict')
+
+  assert.equal(calls.length, 1, 'neither the second nor the third request reached the provider')
+  assert.equal((await store.listCalls(USER, null, 10)).length, 1, 'and neither wrote a row')
+})
+
+test('parallel requests with one key run once', async () => {
+  const { store, calls, deps } = setup(() => ({ status: 200, body: { projects: [] } }))
+  const connection = await connect(store, { scopes: ['deployments:read'] })
+  const fire = () =>
+    runTool(deps, {
+      userId: USER,
+      connectionId: connection.id,
+      toolId: 'vercel.projects.list',
+      args: {},
+      actor: 'user',
+      projectId: null,
+      idempotencyKey: 'race',
+    })
+  const outcomes = await Promise.all([fire(), fire(), fire(), fire(), fire()])
+  const executed = outcomes.filter((outcome) => outcome.kind === 'executed')
+  const inFlight = outcomes.filter((outcome) => outcome.kind === 'refused' && outcome.reason === 'idempotency_in_flight')
+  assert.equal(executed.length, 1, 'exactly one request runs')
+  assert.equal(inFlight.length, 4, 'the losers are told the first run is in flight, not given a wrong answer')
+  assert.equal(calls.length, 1, 'the provider saw one request')
+  assert.equal((await store.listCalls(USER, null, 10)).length, 1, 'and one row exists')
+})
