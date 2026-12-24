@@ -265,7 +265,9 @@ if (!originOk(req)) return badRequest('Invalid origin')
           )
         }
         // This path never reached `exec`, so `no_exec_call` is the honest proof.
-        const message = started.error instanceof Error ? started.error.message : 'تعذّر بدء الوكيل.'
+        // The launch error is an SDK message: it can quote a request URL or a
+        // connection string, and it is both stored and returned here.
+        const message = safeMessage(started.error, 'تعذّر بدء الوكيل.')
         const finished = await markTerminalTask({
           taskId,
           target: 'failed',

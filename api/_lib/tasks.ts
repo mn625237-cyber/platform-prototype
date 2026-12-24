@@ -1,4 +1,5 @@
 import { getSql, type Sql } from './db.js'
+import { safeMessage } from './redact.js'
 import { claimUnconfirmedNotice } from './task-notice.js'
 import { CANCEL_STILL_RUNNING_MESSAGE, CANCEL_UNPROVEN_MESSAGE } from './task-cancel.js'
 import { probeTaskCommand } from './sandbox-probe.js'
@@ -220,7 +221,9 @@ async function reservingIndex(): Promise<'ready' | 'unsupported' | 'unknown'> {
         where: 'tasks/claim-stop',
         kind: 'index_probe_failed',
         name: e instanceof Error ? e.name : typeof e,
-        message: e instanceof Error ? e.message.slice(0, 160) : '',
+        // Retained logs are a distribution channel too: a driver message can quote
+        // the connection string.
+        message: safeMessage(e, '').slice(0, 160),
         ts: Date.now(),
       }),
     )
