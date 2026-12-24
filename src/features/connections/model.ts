@@ -86,6 +86,42 @@ const PROVIDERS: Record<string, { name: string; auth: 'oauth' | 'token'; credent
   },
 }
 
+export type ProbeResult = {
+  ok: boolean
+  account: string | null
+  reason: string | null
+  auditRecorded: boolean
+  callId: string | null
+  connectionId: string
+}
+
+/** What the phone says after a probe: the real account, or the honest reason. */
+export function probeSummary(result: ProbeResult): { tone: StatusTone; headline: string; detail: string } {
+  if (result.ok) {
+    return {
+      tone: 'ok',
+      headline: result.account ? `متصل بحساب ${result.account}` : 'اتصل، والتعريف غير معلن',
+      detail: result.auditRecorded
+        ? 'سُجّل الفحص في سجل التدقيق.'
+        : 'اتصل، لكن لم يُثبت تسجيل الفحص في سجل التدقيق.',
+    }
+  }
+  return {
+    tone: 'bad',
+    headline: PROBE_REASON_COPY[result.reason ?? ''] ?? 'لم يثبت الاتصال.',
+    detail: result.auditRecorded ? 'المحاولة مسجّلة في سجل التدقيق.' : 'لم تُسجَّل محاولة.',
+  }
+}
+
+export const PROBE_REASON_COPY: Record<string, string> = {
+  credential_rejected: 'رفض المزوّد البيانات: الاتصال منتهٍ ويحتاج رمزًا جديدًا.',
+  credential_unavailable: 'البيانات المشفّرة غير قابلة للفتح على الخادم.',
+  scope_not_granted: 'الصلاحية المطلوبة للفحص غير ممنوحة.',
+  not_connected: 'الاتصال غير مهيّأ بعد.',
+  probe_failed: 'تعذّر إكمال الفحص مع المزوّد.',
+  network_error: 'تعذّر الوصول إلى المزوّد.',
+}
+
 export function providerCopy(integrationId: string) {
   return (
     PROVIDERS[integrationId] ?? {

@@ -28,13 +28,20 @@ export async function handleConnectionTest(req: Request, deps: ConnectionRouteDe
     if (result.reason === 'throttled') {
       return json({ error: 'probe_throttled', retry_after_seconds: 5 }, { status: 429 })
     }
-    return json({
+    // The answer is a claim about a real call: it names the account and the audit
+    // row that proves the call happened.
+    const body = {
       ok: result.ok,
       provider_status: result.status,
       account: result.account,
       reason: result.reason ?? null,
+      audit_recorded: Boolean(result.callId),
+      call_id: result.callId ?? null,
       connection: after ? toView(after) : null,
-    })
+    }
+    if (result.reason === 'scope_not_granted') return json(body, { status: 403 })
+    if (result.reason === 'write_tools_disabled') return json(body, { status: 403 })
+    return json(body)
   } catch (e) {
     return serverError(safeMessage(e, 'Failed to test the connection'))
   }

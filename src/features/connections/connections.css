@@ -221,3 +221,38 @@
   .connections-screen { gap: 18px; }
   .connections-card { padding: 18px; }
 }
+
+/* The probe is the one action the phone must offer unambiguously. */
+.connections-probe-button {
+  inline-size: 100%;
+  min-block-size: 48px;
+  font-weight: 600;
+}
+
+.connections-probe {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-block-start: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--conn-border, #243040);
+  font-size: 13px;
+}
+
+.connections-probe.ok {
+  border-color: #2f6f4f;
+  background: rgba(72, 199, 142, 0.08);
+}
+
+.connections-probe.bad {
+  border-color: #6f2f2f;
+  background: rgba(255, 99, 99, 0.08);
+}
+
+.connections-probe-id {
+  font-size: 11px;
+  opacity: 0.75;
+  direction: ltr;
+  unicode-bidi: embed;
+}
