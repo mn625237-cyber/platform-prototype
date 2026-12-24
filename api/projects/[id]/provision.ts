@@ -2,15 +2,32 @@ import { getSessionFromRequest, reauthRequired } from '../../_lib/auth.js'
 import { isGitHubAuthError, listUserRepos, type RepoSummary } from '../../_lib/github.js'
 import { getSql } from '../../_lib/db.js'
 import { createProjectSandbox } from '../../_lib/sandbox.js'
-import { json, badRequest, unauthorized, serverError, originOk } from '../../_lib/http.js'
+import { json, badRequest, unauthorized, originOk } from '../../_lib/http.js'
+import { redactSecrets, redactValue } from '../../_lib/redact.js'
+import {
+  buildAskpassScript,
+  buildCleanupScript,
+  buildCloneScript,
+  clonePaths,
+  isSafeRepoFullName,
+} from '../../_lib/git-credential.js'
 import crypto from 'node:crypto'
+
+/**
+ * Every message that leaves this route goes through the one redactor, with the
+ * user's token among the known secrets, so an SDK or Octokit message that echoes
+ * the credential can never reach the client.
+ */
+function safeFailure(status: number, message: string, secrets: Array<string | undefined>): Response {
+  return json(redactValue({ error: redactSecrets(message, secrets), status }, secrets), { status })
+}
 
 async function loadUserRepos(token: string): Promise<RepoSummary[] | Response> {
   try {
     return await listUserRepos(token)
   } catch (e) {
     if (isGitHubAuthError(e)) return reauthRequired()
-    return serverError(e instanceof Error ? e.message : 'Failed to list repositories')
+    return safeFailure(502, e instanceof Error ? e.message : 'Failed to list repositories', [token])
   }
 }
 
@@ -21,6 +38,27 @@ function projectIdToRepoId(id: string): number | null {
   if (!m) return null
   const n = Number(m[1])
   return Number.isFinite(n) ? n : null
+}
+
+type SandboxLike = Awaited<ReturnType<typeof createProjectSandbox>>
+
+async function chmodQuiet(sandbox: SandboxLike, path: string, mode: number): Promise<void> {
+  try {
+    await sandbox.fs.chmod(path, mode)
+  } catch {
+    // Best effort: the file is removed again in `scrubCredentials` either way.
+  }
+}
+
+/** Removes the credential and its helper, and reports the sandbox's own verdict. */
+async function scrubCredentials(sandbox: SandboxLike, paths: { secretPath: string; askpassPath: string }): Promise<boolean> {
+  try {
+    const cleanup = await sandbox.runCommand({ cmd: 'sh', args: ['-c', buildCleanupScript(paths)] })
+    const out = await (cleanup as unknown as { stdout: () => Promise<string> }).stdout()
+    return /scrubbed=yes/.test(out)
+  } catch {
+    return false
+  }
 }
 
 export async function POST(req: Request): Promise<Response> {
@@ -51,43 +89,52 @@ if (!originOk(req)) return badRequest('Invalid origin')
     `) as { id: string }[]
     const userId = userRows[0].id
 
+    const directory = '/workspaces/repo'
+    // Validate before allocating anything: an unsupported name never reaches a shell.
+    if (!isSafeRepoFullName(repo.full_name)) {
+      return badRequest('Unsupported repository name')
+    }
+
     const sandboxName = `proj-${repoId}-${crypto.randomBytes(6).toString('hex')}`
     const sandbox = await createProjectSandbox({ name: sandboxName, vcpus: 2 })
 
-    const directory = '/workspaces/repo'
-    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo.full_name)) {
-      return badRequest('Unsupported repository name')
+    const secrets = [session.gh_token, process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY]
+    // The credential reaches the sandbox through the filesystem API only, so it is
+    // never an argument, a URL or a stream. When that channel is missing the route
+    // stops rather than fall back to the shape that leaked.
+    const fs = sandbox.fs as { writeFile?: unknown } | undefined
+    if (!fs || typeof fs.writeFile !== 'function') {
+      return safeFailure(
+        503,
+        'credential transport unavailable: refusing to clone with a credential in a command line',
+        secrets,
+      )
     }
-    const cloneUrl = `https://x-access-token:${session.gh_token}@github.com/${repo.full_name}.git`
     const cleanRemote = `https://github.com/${repo.full_name}.git`
-    // The clone URL carries the user token; the token is removed again so the
-    // sandbox can neither push to the remote nor read the credential from .git/config.
-    const cloneScript = `set -e
-mkdir -p /workspaces
-if [ ! -d "${directory}/.git" ]; then
-  git clone "${cloneUrl}" "${directory}" 2>&1 | tail -5 || true
-fi
-if [ -d "${directory}/.git" ]; then
-  git -C "${directory}" remote set-url origin "${cleanRemote}" >/dev/null 2>&1 || true
-  git -C "${directory}" config --local --unset-all credential.helper >/dev/null 2>&1 || true
-fi
-echo "---"
-git -C "${directory}" remote get-url origin 2>&1 || true
-echo "---"
-ls -la "${directory}" 2>&1 | head -5
-echo "---"
-git -C "${directory}" rev-parse --abbrev-ref HEAD 2>&1 || true
-`
-    let cloneStatus = 'unknown'
+    const paths = clonePaths(crypto.randomBytes(8).toString('hex'))
+    let cloned = false
+    let cloneDetail = ''
+    let scrubbed: boolean | null = null
     try {
+      await sandbox.fs.writeFile(paths.secretPath, session.gh_token, 'utf8')
+      await chmodQuiet(sandbox, paths.secretPath, 0o600)
+      await sandbox.fs.writeFile(paths.askpassPath, buildAskpassScript(paths.secretPath), 'utf8')
+      await chmodQuiet(sandbox, paths.askpassPath, 0o700)
+      // argv holds paths only: git reads the credential through GIT_ASKPASS.
       const cmd = await sandbox.runCommand({
         cmd: 'sh',
-        args: ['-c', cloneScript],
+        args: ['-c', buildCloneScript({ directory, repoFullName: repo.full_name, cleanRemote, paths })],
       })
       const stdout = await (cmd as unknown as { stdout: () => Promise<string> }).stdout()
-      cloneStatus = stdout.slice(0, 500)
+      cloned = /cloned=yes/.test(stdout)
+      cloneDetail = redactSecrets(stdout.trim().slice(-300), secrets)
     } catch (e) {
-      cloneStatus = e instanceof Error ? e.message : 'clone failed'
+      cloneDetail = redactSecrets(e instanceof Error ? e.message : 'clone failed', secrets)
+    } finally {
+      scrubbed = await scrubCredentials(sandbox, paths)
+    }
+    if (!cloned) {
+      return safeFailure(502, `repository clone failed: ${cloneDetail}`, secrets)
     }
 
     await sql`
@@ -107,9 +154,16 @@ git -C "${directory}" rev-parse --abbrev-ref HEAD 2>&1 || true
       directory,
       // A session id only exists after the agent actually runs; nothing is invented here.
       opencodeSessionId: null,
-      clonePreview: cloneStatus,
+      // Never the raw stream: a boolean, a scrub verdict and a redacted tail.
+      cloned,
+      credentialsScrubbed: scrubbed,
+      cloneDetail: cloneDetail.slice(0, 300),
     })
   } catch (e) {
-    return serverError(e instanceof Error ? e.message : 'Provision failed')
+    return safeFailure(
+      502,
+      e instanceof Error ? e.message : 'Provision failed',
+      [session.gh_token, process.env.OPENROUTER_API_KEY, process.env.DEEPSEEK_API_KEY],
+    )
   }
 }
