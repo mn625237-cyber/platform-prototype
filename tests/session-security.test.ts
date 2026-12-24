@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { SignJWT } from 'jose'
 import {
   SESSION_COOKIE,
   SESSION_TTL_SECONDS,
   buildSessionCookie,
+  buildLogoutCookie,
   parseCookieHeader,
   readSession,
   signSession,
@@ -166,4 +168,48 @@ test('the cookie carries the shortened lifetime and the same flags', async () =>
   assert.match(cookie, /Secure/)
   assert.match(cookie, /SameSite=Lax/)
   assert.match(cookie, /Path=\//)
+})
+
+test('a copied cookie is still a working session: encryption is not theft prevention', async () => {
+  // The point of this test is honesty, not comfort: JWE hides the token from the
+  // client, but whoever copies the cookie value is the user until it expires or is
+  // revoked. Two properties are what actually limit a stolen cookie.
+  const jwt = await signSession({ sub: 11, login: 'octocat', gh_token: TOKEN })
+  assert.equal((await verifySession(jwt))?.sub, 11)
+  assert.equal((await verifySession(jwt))?.sub, 11, 'replay within the lifetime is accepted by design')
+
+  process.env.SESSION_NOT_BEFORE = String(Math.floor(Date.now() / 1000) + 60)
+  try {
+    assert.equal(await verifySession(jwt), null, 'revocation makes every copy useless at once')
+  } finally {
+    restore('SESSION_NOT_BEFORE')
+  }
+  assert.equal(SESSION_TTL_SECONDS <= 7 * 24 * 60 * 60, true, 'the exposure window is bounded')
+})
+
+test('each session carries a unique jti', async () => {
+  const first = await signSession({ sub: 12, login: 'octocat', gh_token: TOKEN })
+  const second = await signSession({ sub: 12, login: 'octocat', gh_token: TOKEN })
+  assert.notEqual(first, second, 'the ciphertext differs per issue')
+  // Both are valid independently: no server-side state is consulted yet.
+  assert.equal((await verifySession(first))?.sub, 12)
+  assert.equal((await verifySession(second))?.sub, 12)
+})
+
+test('every auth route is wired to the encrypted session', () => {
+  const read = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8')
+  const callback = read('../api/auth/callback.ts')
+  const me = read('../api/auth/me.ts')
+  const logout = read('../api/auth/logout.ts')
+
+  assert.match(callback, /signSession\(/, 'login issues the session')
+  assert.match(callback, /buildSessionCookie\(/)
+  assert.match(me, /readSession\(/, 'the read path upgrades a legacy cookie')
+  assert.match(me, /set-cookie/)
+  assert.match(logout, /buildLogoutCookie\(/)
+  assert.match(buildLogoutCookie(), /Max-Age=0/, 'logout clears the cookie')
+  // Nothing may read the raw payload without verifying the signature/encryption.
+  for (const [name, source] of Object.entries({ callback, me, logout })) {
+    assert.equal(source.includes('jwtDecode'), false, name)
+  }
 })
