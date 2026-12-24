@@ -36,10 +36,10 @@ test('the message is capped so a driver cannot dump a page of SQL', () => {
 
 test('every route that used to echo a raw error now uses the helper', () => {
   const routes = [
-    '../api/tasks/index.ts',
-    '../api/tasks/[id]/index.ts',
-    '../api/projects/index.ts',
-    '../api/projects/[id]/messages.ts',
+    '../api/_lib/routes/tasks.ts',
+    '../api/_lib/routes/tasks-id.ts',
+    '../api/_lib/routes/projects.ts',
+    '../api/_lib/routes/projects-id-messages.ts',
   ]
   for (const file of routes) {
     const source = readFileSync(new URL(file, import.meta.url), 'utf8')

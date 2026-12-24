@@ -10,8 +10,8 @@ import {
 import { decideTerminalWrite, type LifecycleFacts } from '../api/_lib/task-transitions.ts'
 import { claimUnconfirmedNotice } from '../api/_lib/task-notice.ts'
 
-const poll = readFileSync(new URL('../api/tasks/[id]/index.ts', import.meta.url), 'utf8')
-const create = readFileSync(new URL('../api/tasks/index.ts', import.meta.url), 'utf8')
+const poll = readFileSync(new URL('../api/_lib/routes/tasks-id.ts', import.meta.url), 'utf8')
+const create = readFileSync(new URL('../api/_lib/routes/tasks.ts', import.meta.url), 'utf8')
 
 function facts(overrides: Partial<LifecycleFacts> = {}): LifecycleFacts {
   return {

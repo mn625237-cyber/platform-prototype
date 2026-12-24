@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 const tasks = readFileSync('api/_lib/tasks.ts', 'utf8')
-const getTask = readFileSync('api/tasks/[id]/index.ts', 'utf8')
-const cancel = readFileSync('api/tasks/[id]/cancel.ts', 'utf8')
+const getTask = readFileSync('api/_lib/routes/tasks-id.ts', 'utf8')
+const cancel = readFileSync('api/_lib/routes/tasks-id-cancel.ts', 'utf8')
 
 test('the status update is conditional and reports whether it won', () => {
   assert.match(tasks, /expectedStatuses\?: TaskStatus\[\]/)

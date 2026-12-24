@@ -35,7 +35,7 @@ const SAFE = ['safeMessage(', 'redactSecrets(', 'redactValue(', 'scrubDiagnostic
  * proves this allow-list cannot hide a file the scanner no longer flags.
  */
 const COVERED_ELSEWHERE = new Map<string, string>([
-  ['/api/projects/[id]/provision.ts', 'rewritten in #2, asserted by tests/provision-credentials.test.ts'],
+  ['/api/_lib/routes/projects-id-provision.ts', 'rewritten in #2, asserted by tests/provision-credentials.test.ts'],
 ])
 
 function offenders(files: string[]): Array<{ file: string; line: number; text: string }> {
@@ -93,7 +93,7 @@ test('the scanner is not vacuous: it flags the shapes that leaked', () => {
 })
 
 test('the launch failure is redacted before it is stored and returned', () => {
-  const route = readFileSync(new URL('../api/tasks/index.ts', import.meta.url), 'utf8')
+  const route = readFileSync(new URL('../api/_lib/routes/tasks.ts', import.meta.url), 'utf8')
   assert.match(route, /const message = safeMessage\(started\.error, 'تعذّر بدء الوكيل\.'\)/)
   assert.equal(route.includes('started.error instanceof Error ? started.error.message'), false)
 })

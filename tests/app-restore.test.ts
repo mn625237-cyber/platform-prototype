@@ -6,7 +6,7 @@ import { canCancelTask } from '../src/lib/task-control.ts'
 import { isRetryableStatus } from '../src/lib/api-errors.ts'
 
 const app = readFileSync('src/App.tsx', 'utf8')
-const messagesEndpoint = readFileSync('api/projects/[id]/messages.ts', 'utf8')
+const messagesEndpoint = readFileSync('api/_lib/routes/projects-id-messages.ts', 'utf8')
 
 test('the server tells the client which task is still active for a project', () => {
   assert.match(messagesEndpoint, /checkpoint->>'mode' AS mode/)

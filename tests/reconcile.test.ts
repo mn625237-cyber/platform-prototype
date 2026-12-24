@@ -12,7 +12,7 @@ import {
   type RunStatus,
 } from '../api/_lib/run-observation.ts'
 
-const poll = readFileSync(new URL('../api/tasks/[id]/index.ts', import.meta.url), 'utf8')
+const poll = readFileSync(new URL('../api/_lib/routes/tasks-id.ts', import.meta.url), 'utf8')
 
 // A bound exec, and no process-group evidence: exactly what a poll can know.
 const base = { binding: 'sandbox_command' as ExecBinding, group: 'unproven' as GroupEvidence, timeoutExpired: false }

@@ -4,8 +4,8 @@ import { test } from 'node:test'
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
 const probe = read('../api/_lib/sandbox-probe.ts')
-const cancel = read('../api/tasks/[id]/cancel.ts')
-const poll = read('../api/tasks/[id]/index.ts')
+const cancel = read('../api/_lib/routes/tasks-id-cancel.ts')
+const poll = read('../api/_lib/routes/tasks-id.ts')
 const tasks = read('../api/_lib/tasks.ts')
 const flow = read('../api/_lib/task-cancel-flow.ts')
 const migration = read('../migrations/003_cancelling_state.sql')

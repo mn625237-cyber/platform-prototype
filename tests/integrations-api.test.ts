@@ -2,11 +2,11 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { SESSION_COOKIE, signSession } from '../api/_lib/auth.ts'
-import { handleList } from '../api/integrations/index.ts'
-import { handleVerify } from '../api/integrations/[id]/verify.ts'
-import { handleActionList, handleActionRequest } from '../api/integrations/[id]/actions.ts'
-import { handleDecide } from '../api/integrations/actions/[actionId]/decide.ts'
-import { handleAudit } from '../api/integrations/audit.ts'
+import { handleList } from '../api/_lib/routes/integrations.ts'
+import { handleVerify } from '../api/_lib/routes/integrations-id-verify.ts'
+import { handleActionList, handleActionRequest } from '../api/_lib/routes/integrations-id-actions.ts'
+import { handleDecide } from '../api/_lib/routes/integrations-actions-id-decide.ts'
+import { handleAudit } from '../api/_lib/routes/integrations-audit.ts'
 import { pathParam, type RouteDeps } from '../api/_lib/integrations/route-helpers.ts'
 import type { SqlLike } from '../api/_lib/integrations/store.ts'
 import type { FetchLike } from '../api/_lib/integrations/verify.ts'
@@ -351,9 +351,9 @@ test('the audit log needs a session and returns an empty list, not an error', as
 
 test('every mutating route checks the origin, and no route reads the database URL itself', () => {
   const routes = [
-    'api/integrations/[id]/verify.ts',
-    'api/integrations/[id]/actions.ts',
-    'api/integrations/actions/[actionId]/decide.ts',
+    'api/_lib/routes/integrations-id-verify.ts',
+    'api/_lib/routes/integrations-id-actions.ts',
+    'api/_lib/routes/integrations-actions-id-decide.ts',
   ]
   for (const route of routes) {
     const source = readFileSync(route, 'utf8')
@@ -361,8 +361,8 @@ test('every mutating route checks the origin, and no route reads the database UR
     assert.equal(/process\.env\.DATABASE_URL/.test(source), false, `${route} must not read DATABASE_URL`)
     assert.equal(/sandbox/i.test(source), false, `${route} must not touch the sandbox`)
   }
-  const listRoute = readFileSync('api/integrations/index.ts', 'utf8')
-  const auditRoute = readFileSync('api/integrations/audit.ts', 'utf8')
+  const listRoute = readFileSync('api/_lib/routes/integrations.ts', 'utf8')
+  const auditRoute = readFileSync('api/_lib/routes/integrations-audit.ts', 'utf8')
   for (const source of [listRoute, auditRoute]) {
     assert.equal(/process\.env\.DATABASE_URL/.test(source), false)
     assert.match(source, /getSessionFromRequest/)

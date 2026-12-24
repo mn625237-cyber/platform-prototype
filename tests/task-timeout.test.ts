@@ -49,7 +49,7 @@ test('the unconfirmed message never claims the process stopped', () => {
 import { readFileSync } from 'node:fs'
 
 const sandbox = readFileSync('api/_lib/sandbox.ts', 'utf8')
-const createTask = readFileSync('api/tasks/index.ts', 'utf8')
+const createTask = readFileSync('api/_lib/routes/tasks.ts', 'utf8')
 
 test('the runner forwards timeoutMs to the sandbox as an exec-time deadline', () => {
   assert.match(sandbox, /\.\.\.limits/)
