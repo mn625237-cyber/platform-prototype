@@ -32,6 +32,8 @@ export function methodNotAllowed(allow: string): Response {
   })
 }
 
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+
 export function originOk(req: Request): boolean {
   const origin = req.headers.get('origin')
   const host = req.headers.get('host')
@@ -39,6 +41,64 @@ export function originOk(req: Request): boolean {
   try {
     const u = new URL(origin)
     return u.host === host
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The origin this request was addressed to, as the deployment sees it.
+ * `x-forwarded-proto` is what the platform sets in front of the function; without
+ * it the deployment is assumed to be HTTPS.
+ */
+export function expectedOrigin(req: Request): string | null {
+  const host = req.headers.get('host')
+  if (!host) return null
+  const proto = forwardedProto(req)
+  if (!proto) return null
+  try {
+    return new URL(`${proto}://${host}`).origin
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The scheme the deployment terminated, from `x-forwarded-proto`.
+ *
+ * Vercel sets this header itself, so a client cannot choose the scheme of a
+ * request that reaches the function. When the value is a chain, an `https` entry
+ * wins: a forged `http` can then only make the caller's own request fail, never
+ * downgrade the comparison. A chain that is neither `http` nor `https` is
+ * unreadable and refuses the request instead of guessing.
+ */
+function forwardedProto(req: Request): 'http' | 'https' | null {
+  const raw = req.headers.get('x-forwarded-proto')
+  if (!raw) return 'https'
+  const values = raw
+    .split(',')
+    .map((value) => value.trim().toLowerCase())
+    .filter((value) => value.length > 0)
+  if (values.length === 0) return 'https'
+  if (values.includes('https')) return 'https'
+  if (values.every((value) => value === 'http')) return 'http'
+  return null
+}
+
+/**
+ * Full-origin comparison for state-changing requests: scheme, host and port.
+ *
+ * A missing `Origin` is only accepted for safe methods, `http` on an `https`
+ * deployment is a mismatch even on the same host, and a different port is a
+ * different origin. `originOk` stays permissive for reads.
+ */
+export function originOkStrict(req: Request): boolean {
+  const expected = expectedOrigin(req)
+  if (!expected) return false
+  const origin = req.headers.get('origin')
+  if (!origin) return SAFE_METHODS.has(req.method.toUpperCase())
+  try {
+    return new URL(origin).origin === expected
   } catch {
     return false
   }
