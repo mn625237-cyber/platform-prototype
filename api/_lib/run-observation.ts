@@ -63,7 +63,27 @@ export function classifyCommandLookupError(error: unknown): 'absent' | 'unknown'
 
 export type RunStatus = 'running' | 'cancelling'
 export type RunObservationKind = 'exited' | 'absent' | 'sandbox_down' | 'unknown' | 'running'
-export type RunOwnership = 'ours' | 'foreign' | 'unknown'
+
+/**
+ * What ties the observed exec to this task.
+ *
+ * A `commandId` on its own is not a key: the sandbox API addresses a command as
+ * `/v2/sandboxes/sessions/<sessionId>/cmd/<cmdId>`, so the id is only meaningful
+ * inside the sandbox session that minted it. The binding is therefore the pair
+ * `(sandboxName, commandId)` recorded in the task checkpoint at launch, and
+ * `sandbox_command` may only be claimed when both are present and the read came
+ * from that sandbox. Without the pair nothing is bound and nothing is closed.
+ */
+export type ExecBinding = 'sandbox_command' | 'none'
+
+/**
+ * Process-group evidence for the *signal* path, never for a plain poll.
+ *
+ * Only `runStopSequence` can prove a group is ours (launch marker in the
+ * environment, one session, start times). A poll has no such evidence, so it
+ * reports `unproven` — it must not borrow an ownership value it never observed.
+ */
+export type GroupEvidence = 'ours' | 'foreign' | 'unproven'
 
 export type ReconcileReason =
   | 'command_exited'
@@ -89,7 +109,8 @@ export type ReconcileDecision = {
   audit: {
     status: RunStatus
     observed: RunObservationKind
-    ownership: RunOwnership
+    binding: ExecBinding
+    group: GroupEvidence
     exitCode: number | null
     reason: ReconcileReason
   }
@@ -109,15 +130,16 @@ export type ReconcileDecision = {
 export function reconcileRun(input: {
   status: RunStatus
   observation: RunObservationKind
-  hasExecReference: boolean
-  ownership: RunOwnership
+  binding: ExecBinding
+  group: GroupEvidence
   timeoutExpired: boolean
   exitCode?: number | null
 }): ReconcileDecision {
   const base = {
     status: input.status,
     observed: input.observation,
-    ownership: input.ownership,
+    binding: input.binding,
+    group: input.group,
     exitCode: input.exitCode ?? null,
   }
   const decide = (
@@ -128,13 +150,13 @@ export function reconcileRun(input: {
     notice: ReconcileDecision['notice'] = 'none',
   ): ReconcileDecision => ({ action, target, proof, reason, notice, audit: { ...base, reason } })
 
-  // No exec to reason about: a row is never closed on a guess about what it owns.
-  if (!input.hasExecReference) return decide('hold', null, null, 'no_exec_reference', 'transport')
+  // No bound exec to reason about: a row is never closed on a guess about what it owns.
+  if (input.binding === 'none') return decide('hold', null, null, 'no_exec_reference', 'transport')
 
   if (input.observation === 'exited') {
-    // Ownership is checked before any target: an exec that belongs to someone
-    // else must not close this row, not even as `cancelled`.
-    if (input.ownership === 'foreign') return decide('hold', null, null, 'foreign_process', 'transport')
+    // Group evidence is checked before any target: an exec that belongs to
+    // someone else must not close this row, not even as `cancelled`.
+    if (input.group === 'foreign') return decide('hold', null, null, 'foreign_process', 'transport')
     if (input.status === 'cancelling') return decide('finalize', 'cancelled', 'cancel_exited', 'cancelled_exited')
     return decide('settle', null, 'command_exited', 'command_exited')
   }
@@ -162,7 +184,7 @@ export function reconcileRun(input: {
   // `unknown`: the question failed. Never an exit, never a released lock, and the
   // deadline does not turn a failed question into a stop proof — the notice says
   // the record could not be read, which is what actually happened.
-  if (input.ownership === 'foreign') return decide('hold', null, null, 'foreign_process', 'transport')
+  if (input.group === 'foreign') return decide('hold', null, null, 'foreign_process', 'transport')
   return decide('hold', null, null, 'transport_failure', 'transport')
 }
 
@@ -180,13 +202,15 @@ function observationOf(input: { command: CommandRead; sandbox: SandboxRead }): R
 export function decideRunAction(input: {
   command: CommandRead
   sandbox: SandboxRead
+  binding: ExecBinding
   timeoutExpired: boolean
 }): RunAction {
   const decision = reconcileRun({
     status: 'running',
     observation: observationOf(input),
-    hasExecReference: true,
-    ownership: 'unknown',
+    binding: input.binding,
+    // A poll reads no process group, so it cannot claim more than this.
+    group: 'unproven',
     timeoutExpired: input.timeoutExpired,
   })
   if (decision.action === 'settle') return { kind: 'settle' }
