@@ -19,6 +19,7 @@ import { describeApiError, describeNetworkError, isRetryableStatus } from './lib
 import { parseChatMessages, type ChatMessage } from './lib/chat'
 import { deriveEngineState, ENGINE_STATE_COPY } from './lib/engine-state'
 import { asTaskChanges, changeHeadline, changeStatusLabel, changeTotals, type TaskChanges } from './lib/changes'
+import { publishRefusalMessage, requestTaskPublish } from './lib/task-control'
 import { canCancelTask, requestTaskCancel, taskOutcomeNotice } from './lib/task-control'
 import {
   DEFAULT_PROVIDER,
@@ -94,6 +95,10 @@ function App() {
   const [pollNonce, setPollNonce] = useState(0)
   const [blockedTaskId, setBlockedTaskId] = useState<string | null>(null)
   const [cancelling, setCancelling] = useState(false)
+  const [publishBranch, setPublishBranch] = useState('')
+  const [publishing, setPublishing] = useState(false)
+  const [publishNotice, setPublishNotice] = useState('')
+  const [publishedUrl, setPublishedUrl] = useState('')
   const [messagesVersion, setMessagesVersion] = useState(0)
   const [taskStartedAt, setTaskStartedAt] = useState<string | null>(null)
   const [taskStopUnconfirmed, setTaskStopUnconfirmed] = useState(false)
@@ -417,6 +422,29 @@ function App() {
     } catch {
       setChatError(describeNetworkError('send'))
       setSending(false)
+    }
+  }
+
+  // Publishing is the human approval: the button sends approve=true with a new branch
+  // name, and the server creates the branch, the commit and the pull request.
+  async function publishTask(taskId: string) {
+    if (publishing) return
+    const branch = (publishBranch || `platform/run-${taskId.slice(0, 8)}`).trim()
+    setPublishing(true)
+    setPublishNotice('')
+    setPublishedUrl('')
+    try {
+      const outcome = await requestTaskPublish(taskId, { branch })
+      if (outcome.kind === 'published') {
+        setPublishedUrl(outcome.prUrl)
+        setPublishNotice(`أُنشئ طلب الدمج من ${outcome.files} ملفًا على ${outcome.branch}.`)
+      } else if (outcome.kind === 'refused') {
+        setPublishNotice(publishRefusalMessage(outcome.reason))
+      } else {
+        setPublishNotice(outcome.message)
+      }
+    } finally {
+      setPublishing(false)
     }
   }
 
@@ -768,6 +796,33 @@ function App() {
                 )}
                 {taskChanges.truncated && (
                   <p className="hint">تُعرض أول {taskChanges.files.length} ملفات فقط.</p>
+                )}
+                {taskStatus === 'completed' && currentTaskId && (
+                  <div className="publish-block">
+                    <label htmlFor="publish-branch">اسم الفرع الجديد</label>
+                    <input
+                      id="publish-branch"
+                      value={publishBranch}
+                      onChange={(event) => setPublishBranch(event.target.value)}
+                      placeholder={`platform/run-${String(currentTaskId).slice(0, 8)}`}
+                      dir="ltr"
+                    />
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={publishing}
+                      onClick={() => void publishTask(currentTaskId)}
+                    >
+                      {publishing ? 'جارٍ النشر…' : 'أنشئ طلب دمج'}
+                    </button>
+                    <p className="hint">لا يُدفع إلى الفرع الافتراضي، ولا دمج تلقائي. الموافقة هي ضغطك هذا الزر.</p>
+                    {publishNotice && <p className="hint">{publishNotice}</p>}
+                    {publishedUrl && (
+                      <a href={publishedUrl} target="_blank" rel="noreferrer">
+                        افتح طلب الدمج
+                      </a>
+                    )}
+                  </div>
                 )}
               </div>
             )}

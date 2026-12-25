@@ -81,3 +81,72 @@ export function taskOutcomeNotice(task: TaskOutcome): string {
   if (task.status === 'cancelled') return 'أُلغيت المهمة وتوقف الوكيل.'
   return ''
 }
+
+type PublishFetch = (
+  input: string,
+  init?: { method?: string; headers?: Record<string, string>; body?: string },
+) => Promise<{ status: number; json?: () => Promise<unknown> }>
+
+export type PublishOutcome =
+  | { kind: 'published'; prUrl: string; branch: string; files: number; auditId: string | null }
+  | { kind: 'refused'; reason: string }
+  | { kind: 'error'; message: string }
+
+/** Publishing is the human act: the branch is the only thing this sends, never a token. */
+export async function requestTaskPublish(
+  taskId: string,
+  options: { branch: string; title?: string; tests?: string; jobUrl?: string },
+  fetchImpl: PublishFetch = fetch,
+): Promise<PublishOutcome> {
+  try {
+    const res = await fetchImpl(`/api/tasks/${encodeURIComponent(taskId)}/publish`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        approve: true,
+        branch: options.branch,
+        title: options.title,
+        tests: options.tests,
+        job_url: options.jobUrl,
+      }),
+    })
+    const payload = (typeof res.json === 'function' ? await res.json().catch(() => null) : null) as
+      | { pr_url?: string; branch?: string; files?: number; audit_id?: string | null; error?: string }
+      | null
+    if (res.status === 201 && payload?.pr_url) {
+      return {
+        kind: 'published',
+        prUrl: payload.pr_url,
+        branch: payload.branch ?? options.branch,
+        files: payload.files ?? 0,
+        auditId: payload.audit_id ?? null,
+      }
+    }
+    return { kind: 'refused', reason: payload?.error ?? `http_${res.status}` }
+  } catch {
+    return { kind: 'error', message: describeNetworkError('generic') }
+  }
+}
+
+export function publishRefusalMessage(reason: string): string {
+  switch (reason) {
+    case 'approval_required':
+      return 'النشر يحتاج موافقة صريحة؛ لم يُرسل شيء.'
+    case 'task_not_completed':
+      return 'المهمة لم تكتمل بعد؛ لا يُنشر عمل جارٍ.'
+    case 'not_a_write_task':
+      return 'هذه مهمة قراءة؛ لا تغييرات تُنشر.'
+    case 'no_changes':
+    case 'artifacts_missing':
+      return 'لا تغييرات محفوظة من هذه المهمة، فلا شيء يُنشر.'
+    case 'artifact_too_large':
+      return 'أحد الملفات أكبر من الحد؛ لن يُنشر ناقصًا.'
+    case 'default_branch_refused':
+      return 'النشر إلى الفرع الافتراضي ممنوع؛ اختر اسم فرع جديد.'
+    case 'invalid_branch':
+    case 'empty_branch':
+      return 'اسم الفرع غير صالح.'
+    default:
+      return describeTaskError(reason)
+  }
+}
