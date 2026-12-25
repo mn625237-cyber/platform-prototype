@@ -4,6 +4,7 @@ import { buildAgentLauncherInstallScript, buildAgentPaths } from './agent-proces
 import { extractCommandId } from './command-id.js'
 import { runAgentCommand } from './agent-run.js'
 import { assertReadonlyReady } from './opencode-config.js'
+import { requireExecutionEnvironment } from './deployment-env.js'
 
 export type SandboxRunResult = { commandId: string; agentPidFile: string | null }
 
@@ -19,6 +20,7 @@ export async function createProjectSandbox(params: {
   vcpus?: number
   timeoutMs?: number
 }): Promise<Sandbox> {
+  requireExecutionEnvironment()
   const opts = {
     name: params.name,
     resources: { vcpus: params.vcpus ?? 2 },
@@ -28,6 +30,7 @@ export async function createProjectSandbox(params: {
 }
 
 export async function getSandboxByName(name: string): Promise<Sandbox> {
+  requireExecutionEnvironment()
   return await Sandbox.get({ name } as Parameters<typeof Sandbox.get>[0])
 }
 
@@ -38,6 +41,7 @@ export async function runOpencodeCommand(
   env?: Record<string, string>,
   opts?: { readOnly?: boolean; timeoutMs?: number; launchId?: string },
 ): Promise<SandboxRunResult> {
+  requireExecutionEnvironment()
   const directory = cwd ?? '.'
   const { pidFile, scriptPath } = buildAgentPaths(crypto.randomUUID())
   // The marker is how a stop attempt proves the group still belongs to us: a
@@ -84,6 +88,7 @@ export async function runOpencodeCommand(
 
 /** Reads the sandbox clock in /proc/uptime ticks, the same clock as process start times. */
 export async function readSandboxTicks(sandbox: Sandbox): Promise<number | null> {
+  requireExecutionEnvironment()
   try {
     const out = await runShellCapture(sandbox, "awk '{printf \"%d\", $1*100}' /proc/uptime 2>/dev/null || true")
     const value = out.stdout.trim()
@@ -94,6 +99,7 @@ export async function readSandboxTicks(sandbox: Sandbox): Promise<number | null>
 }
 
 export async function getCommandStatus(sandbox: Sandbox, commandId: string): Promise<SandboxCommandStatus> {
+  requireExecutionEnvironment()
   const cmd = await sandbox.getCommand(commandId)
   const c = cmd as unknown as {
     exitCode?: number | null
@@ -113,6 +119,7 @@ export async function getCommandStatus(sandbox: Sandbox, commandId: string): Pro
 }
 
 export async function stopSandbox(sandbox: Sandbox): Promise<void> {
+  requireExecutionEnvironment()
   await sandbox.stop()
 }
 
@@ -123,6 +130,7 @@ export async function runShellCapture(
   script: string,
   env?: Record<string, string>,
 ): Promise<ShellCapture> {
+  requireExecutionEnvironment()
   const cmd = await sandbox.runCommand({
     cmd: 'sh',
     args: ['-c', script],

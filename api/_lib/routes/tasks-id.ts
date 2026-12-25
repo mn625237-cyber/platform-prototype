@@ -54,6 +54,7 @@ import {
 } from '../run-observation.js'
 import { getSql } from '../db.js'
 import { json, badRequest, unauthorized, notFound, serverError } from '../http.js'
+import { executionBlockedBody, executionEnvironmentAllowed } from '../deployment-env.js'
 
 export const config = { runtime: 'nodejs' as const }
 
@@ -325,6 +326,9 @@ async function recoverCancellingTask(params: {
 export async function GET(req: Request): Promise<Response> {
 const session = await getSessionFromRequest(req)
   if (!session) return unauthorized()
+
+  // Preview deployments may look at the platform; they may never touch a real sandbox.
+  if (!executionEnvironmentAllowed()) return json(executionBlockedBody(), { status: 503 })
 
   const url = new URL(req.url)
   const pathMatch = /\/api\/tasks\/([^/]+)(?:\/|$)/.exec(url.pathname)

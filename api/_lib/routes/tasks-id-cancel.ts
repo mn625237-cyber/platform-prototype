@@ -11,6 +11,7 @@ import {
 import type { TerminalProof } from '../task-transitions.js'
 import { buildCancelFailure, type CancelStage } from '../cancel-failure.js'
 import { json, badRequest, unauthorized, notFound, originOkStrict } from '../http.js'
+import { executionBlockedBody, executionEnvironmentAllowed } from '../deployment-env.js'
 
 export const config = { runtime: 'nodejs' as const }
 
@@ -48,6 +49,9 @@ export async function POST(req: Request): Promise<Response> {
   if (!originOkStrict(req)) return badRequest('Invalid origin')
   const session = await getSessionFromRequest(req)
   if (!session) return unauthorized()
+
+  // Preview deployments may look at the platform; they may never touch a real sandbox.
+  if (!executionEnvironmentAllowed()) return json(executionBlockedBody(), { status: 503 })
 
   const url = new URL(req.url)
   const pathMatch = /\/api\/tasks\/([^/]+)\/cancel/.exec(url.pathname)

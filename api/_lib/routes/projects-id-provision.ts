@@ -7,6 +7,7 @@ import { redactSecrets, redactValue } from '../redact.js'
 import { clonePaths, isSafeRepoFullName, provisionRepository } from '../git-credential.js'
 import { secureWrite, type SecureFileChannel } from '../sandbox-files.js'
 import crypto from 'node:crypto'
+import { executionBlockedBody, executionEnvironmentAllowed } from '../deployment-env.js'
 
 /**
  * Every message that leaves this route goes through the one redactor, with the
@@ -39,6 +40,9 @@ export async function POST(req: Request): Promise<Response> {
   if (!originOkStrict(req)) return badRequest('Invalid origin')
   const session = await getSessionFromRequest(req)
   if (!session) return unauthorized()
+
+  // Preview deployments may look at the platform; they may never touch a real sandbox.
+  if (!executionEnvironmentAllowed()) return json(executionBlockedBody(), { status: 503 })
 
   const url = new URL(req.url)
   const pathMatch = /\/api\/projects\/([^/]+)\/provision/.exec(url.pathname)
