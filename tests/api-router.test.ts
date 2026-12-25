@@ -32,6 +32,7 @@ test('the router mounts every route the application had before consolidation', (
       'tasks',
       'tasks/:id',
       'tasks/:id/cancel',
+      'tasks/:id/publish',
       'tools',
       'tools/calls',
       'tools/calls/:id/decide',
@@ -62,6 +63,7 @@ test('each route resolves for the methods its module exports, and refuses the re
     ['tasks', ['POST']],
     ['tasks/:id', ['GET']],
     ['tasks/:id/cancel', ['POST']],
+    ['tasks/:id/publish', ['POST']],
     ['tools', ['GET']],
     ['tools/run', ['POST']],
     ['tools/calls', ['GET']],
@@ -127,5 +129,5 @@ test('no handler is left behind as its own function, and the moved modules stay 
     assert.equal(functions.includes(`${legacy}.ts`), false, `${legacy}.ts must not be a function any more`)
   }
   const modules = readdirSync(new URL('../api/_lib/routes', import.meta.url))
-  assert.equal(modules.length, 24, 'the 24 route modules are all under the ignored _lib path')
+  assert.equal(modules.length, 25, 'the 25 route modules are all under the ignored _lib path')
 })

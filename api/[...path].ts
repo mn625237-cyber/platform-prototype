@@ -19,6 +19,7 @@ import * as projectsIdProvision from './_lib/routes/projects-id-provision.js'
 import * as tasks from './_lib/routes/tasks.js'
 import * as tasksId from './_lib/routes/tasks-id.js'
 import * as tasksIdCancel from './_lib/routes/tasks-id-cancel.js'
+import * as tasksIdPublish from './_lib/routes/tasks-id-publish.js'
 import * as tools from './_lib/routes/tools.js'
 import * as toolsRun from './_lib/routes/tools-run.js'
 import * as toolsCalls from './_lib/routes/tools-calls.js'
@@ -46,6 +47,7 @@ export const ROUTES: RouteEntry[] = [
   { pattern: 'tasks', module: tasks },
   { pattern: 'tasks/:id', module: tasksId },
   { pattern: 'tasks/:id/cancel', module: tasksIdCancel },
+  { pattern: 'tasks/:id/publish', module: tasksIdPublish },
   { pattern: 'integrations', module: integrations },
   { pattern: 'integrations/audit', module: integrationsAudit },
   { pattern: 'integrations/:id/actions', module: integrationsIdActions },

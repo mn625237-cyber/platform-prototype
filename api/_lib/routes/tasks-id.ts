@@ -53,6 +53,7 @@ import {
   type SandboxRead,
 } from '../run-observation.js'
 import { getSql } from '../db.js'
+import { MAX_ARTIFACTS, buildArtifactEmitScript, isSafeRepoPath, parseArtifactEmit } from '../publish.js'
 import { json, badRequest, unauthorized, notFound, serverError } from '../http.js'
 import { executionBlockedBody, executionEnvironmentAllowed } from '../deployment-env.js'
 
@@ -72,6 +73,8 @@ type Checkpoint = {
   baselineTree?: string | null
   changes?: ChangeSummary
   stopUnconfirmed?: boolean
+  /** The changed bytes, kept because the sandbox is gone before a human publishes. */
+  artifacts?: Array<{ path: string; status: string; contentBase64: string | null }>
 }
 
 /**
@@ -682,6 +685,17 @@ const session = await getSessionFromRequest(req)
                       nameStatusText: nameStatus.stdout,
                       numStatText: numStat.stdout,
                     })
+                    // The sandbox is gone by the time a human presses "publish", so the
+                    // changed bytes are captured now, bounded, and never truncated.
+                    const files = checkpoint.changes.files.filter((file) => !file.status.startsWith('D'))
+                    const paths = files.map((file) => file.path).filter(isSafeRepoPath).slice(0, MAX_ARTIFACTS)
+                    const statuses = Object.fromEntries(files.map((file) => [file.path, file.status]))
+                    const emitted = await runShellCapture(
+                      sandbox,
+                      buildArtifactEmitScript({ directory, headTree, paths }),
+                    )
+                    const parsed = parseArtifactEmit(emitted.stdout, statuses)
+                    checkpoint.artifacts = parsed.ok ? parsed.artifacts : []
                     await updateFinalCheckpoint({ taskId, status: 'completed', checkpoint })
                   }
                 } catch {

@@ -1024,3 +1024,15 @@ textarea { font: inherit; }
 @media (prefers-reduced-motion: reduce) {
   .task-live-head svg { animation: none; }
 }
+
+.publish-block {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+}
+
+.publish-block input {
+  font-family: ui-monospace, monospace;
+}
