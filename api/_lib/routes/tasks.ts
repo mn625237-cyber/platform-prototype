@@ -37,6 +37,7 @@ import {
 } from '../tasks.js'
 import { json, badRequest, unauthorized, serverError, originOkStrict, readJson } from '../http.js'
 import { safeMessage } from '../redact.js'
+import { executionBlockedBody, executionEnvironmentAllowed } from '../deployment-env.js'
 
 export const config = { runtime: 'nodejs' as const }
 
@@ -54,6 +55,9 @@ export async function POST(req: Request): Promise<Response> {
 if (!originOkStrict(req)) return badRequest('Invalid origin')
   const session = await getSessionFromRequest(req)
   if (!session) return unauthorized()
+
+  // Preview deployments may look at the platform; they may never touch a real sandbox.
+  if (!executionEnvironmentAllowed()) return json(executionBlockedBody(), { status: 503 })
 
   const body = await readJson<CreateBody>(req)
   if (!body || !body.projectId || !body.prompt || !body.idempotencyKey) {

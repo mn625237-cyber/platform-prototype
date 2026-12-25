@@ -1,4 +1,5 @@
 import { getSandboxByName, runShellCapture } from './sandbox.js'
+import { ExecutionEnvironmentBlocked } from './deployment-env.js'
 import { readCheckpoint, readLaunchRef, type LaunchRef } from './task-cancel.js'
 import type { LivenessState } from './task-guard.js'
 import { decideGroupOwnership, type GroupEvidence, type ProcessFacts } from './launch-identity.js'
@@ -18,7 +19,9 @@ type SandboxHandle = Awaited<ReturnType<typeof getSandboxByName>>
 async function openSandbox(name: string): Promise<SandboxHandle | null> {
   try {
     return await getSandboxByName(name)
-  } catch {
+  } catch (error) {
+    // "Unreachable" is not "gone": a refusal must never be read as a stopped sandbox.
+    if (error instanceof ExecutionEnvironmentBlocked) throw error
     return null
   }
 }
