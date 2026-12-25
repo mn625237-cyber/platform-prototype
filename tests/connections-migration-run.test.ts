@@ -177,11 +177,23 @@ function hydrateLibraries(libDir: string): string {
   for (const name of readdirSync(libDir)) {
     if (!name.includes('.so')) continue
     const source = path.join(libDir, name)
-    symlinkSync(source, path.join(target, name))
+    linkInto(source, path.join(target, name))
     const versioned = /^(.+\.so)\.(\d+)(?:\.\d+)+$/.exec(name)
-    if (versioned) symlinkSync(source, path.join(target, `${versioned[1]}.${versioned[2]}`))
+    if (versioned) linkInto(source, path.join(target, `${versioned[1]}.${versioned[2]}`))
   }
   return target
+}
+
+/**
+ * The package sometimes ships the soname as a real link already, and one library can
+ * answer two names: an existing target is the same answer, not a failure.
+ */
+function linkInto(source: string, target: string): void {
+  try {
+    symlinkSync(source, target)
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'EEXIST') throw error
+  }
 }
 
 function run(bin: string, args: string[], libDir: string) {
